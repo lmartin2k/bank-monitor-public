@@ -1,0 +1,7 @@
+ticker,issuer,regulator,as_of_date,supply_b,reserves_b,tbills_pct,repo_pct,mmf_pct,cash_bank_pct,custodian,audit_firm,assurance_tier,genius_50b_audit_req,source_url
+USDC,Circle,OCC / State (Fed >$10B),2026-11-30,68.5,68.6,45.0,35.0,12.0,8.0,BNY Mellon / BlackRock,Deloitte,Monthly AICPA Attestation + SEC Form N-MFP,Yes (>$50B),https://www.circle.com/transparency
+PYUSD,Paxos Trust Company,OCC / NYDFS,2026-11-30,1.2,1.21,55.0,40.0,0.0,5.0,BNY Mellon / State Street,Withum,Monthly AICPA Attestation,No (<$50B),https://www.paxos.com/transparency
+USDG,Paxos Trust Company,OCC / NYDFS / MAS,2026-11-30,0.8,0.81,50.0,42.0,0.0,8.0,DBS / U.S. Custody Banks,Withum,Monthly AICPA Attestation,No (<$50B),https://www.paxos.com/transparency
+USDP,Paxos Trust Company,OCC / NYDFS,2026-11-30,0.1,0.10,60.0,35.0,0.0,5.0,BNY Mellon,Withum,Monthly AICPA Attestation,No (<$50B),https://www.paxos.com/transparency
+RLUSD,Standard Custody & Trust,NYDFS,2026-11-30,0.6,0.61,70.0,15.0,5.0,10.0,BNY Mellon,BPM,Monthly AICPA Attestation,No (<$50B),https://ripple.com/solutions/stablecoin
+GUSD,Gemini Trust Company,NYDFS,2026-11-30,0.05,0.05,0.0,0.0,90.0,10.0,State Street / Goldman Sachs MMF,BPM,Monthly AICPA Attestation,No (<$50B),https://www.gemini.com/dollar
