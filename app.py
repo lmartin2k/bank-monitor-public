@@ -75,7 +75,6 @@ inject_sidebar_svg_icons(
         "brokered_deposits": "capital_liquidity.svg",
         "international": "international_globe.svg",
         "bhc_pulse": "institutions_bank.svg",
-        "entity_dossier": "settings_rails.svg",
     }
 )
 
@@ -109,13 +108,6 @@ pg = st.navigation(
                 "pages/7_bhc_pulse.py",
                 title="BHC Industry & Peer Pulse",
                 url_path="bhc_pulse",
-            ),
-        ],
-        "Institution Dossier": [
-            st.Page(
-                "pages/3_entity_dossier.py",
-                title="Bank & BHC 12Q Dossier",
-                url_path="entity_dossier",
             ),
         ],
     }
