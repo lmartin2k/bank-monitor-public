@@ -43,6 +43,15 @@ st.markdown(
 quarters = get_available_quarters()
 states_list = get_available_states()
 avail_cols = get_metrics_columns()
+existing_tables = set(
+    run_query("SELECT name FROM sqlite_master WHERE type='table'")["name"].tolist()
+)
+has_enforcement = "enforcement_actions" in existing_tables
+ea_cols = (
+    set(run_query("PRAGMA table_info(enforcement_actions)")["name"].tolist())
+    if has_enforcement
+    else set()
+)
 
 bd_mode = st.radio(
     "Market Perspective",
@@ -147,6 +156,12 @@ fw_label_sql = safe_col_sql(
     "m.capital_framework",
     "CASE WHEN m.total_assets < 10000000 AND m.tier1_leverage_ratio IS NOT NULL AND m.cet1_ratio IS NULL THEN 'CBLR (8%)' ELSE 'Basel III' END",
 )
+b_exclude_open_ea = st.checkbox(
+    "Exclude Banks with Open Regulatory Enforcement Orders (Sec. 29 / Capital-Order Guardrail)",
+    value=False,
+    key="t4_excl_ea",
+)
+
 brok_1yr_sql = safe_col_sql(avail_cols, "brokered_mat_le_1yr", "ROUND(m.brokered_mat_le_1yr / 1000.0, 1)")
 recip_m_sql = safe_col_sql(avail_cols, "reciprocal_deposits", "ROUND(m.reciprocal_deposits / 1000.0, 1)")
 brecip_m_sql = safe_col_sql(avail_cols, "brokered_reciprocal_deposits", "ROUND(m.brokered_reciprocal_deposits / 1000.0, 1)")
@@ -224,11 +239,32 @@ if b_state != "All States":
     where_clauses.append("b.state = ?")
     params.append(b_state)
 
+ea_join_sql = ""
+ea_select_sql = '0 AS "Open Orders", NULL AS "Order Agency",'
+if has_enforcement:
+    role_filter = "AND COALESCE(record_role, 'Primary') != 'Termination'" if "record_role" in ea_cols else ""
+    ea_join_sql = f"""
+    LEFT JOIN (
+        SELECT cert_number,
+               COUNT(*) AS open_order_cnt,
+               GROUP_CONCAT(DISTINCT regulator) AS order_agencies
+        FROM enforcement_actions
+        WHERE UPPER(status) = 'OPEN'
+          AND UPPER(COALESCE(entity_level, 'Bank')) = 'BANK'
+          {role_filter}
+        GROUP BY cert_number
+    ) ea ON b.cert_number = ea.cert_number
+    """
+    ea_select_sql = 'COALESCE(ea.open_order_cnt, 0) AS "Open Orders", ea.order_agencies AS "Order Agency",'
+    if b_exclude_open_ea:
+        where_clauses.append("COALESCE(ea.open_order_cnt, 0) = 0")
+
 b_sql = f"""
     SELECT b.cert_number AS "FDIC Cert",
            b.bank_name AS "Bank Name",
            b.state AS "State",
            {fw_label_sql} AS "Capital Framework",
+           {ea_select_sql}
            ROUND(m.total_assets / 1000.0, 1) AS "Assets ($M)",
            ROUND(m.total_deposits / 1000.0, 1) AS "Deposits ($M)",
            ROUND(m.loans_to_deposits * 100, 1) AS "Loans / Dep (%)",
@@ -249,6 +285,7 @@ b_sql = f"""
            {unrl_t4_sql} AS "Unrl G/L / CET1 (%)"
     FROM quarterly_metrics m
     JOIN banks b ON m.rssd_id = b.rssd_id
+    {ea_join_sql}
     WHERE {" AND ".join(where_clauses)}
     ORDER BY {b_order_map[b_sort]}
     LIMIT 300
@@ -272,7 +309,7 @@ if not broker_df.empty:
 
 display_cols = (
     [
-        "FDIC Cert", "Bank Name", "State", "Capital Framework", "Assets ($M)", "Loans / Dep (%)",
+        "FDIC Cert", "Bank Name", "State", "Capital Framework", "Open Orders", "Order Agency", "Assets ($M)", "Loans / Dep (%)",
         "Funding Gap ($M)", "Brokered ($M)", "Brokered / Dep (%)",
         "Brok. Mat ≤1Y ($M)", "Brokered Recip ($M)", "Cost of Dep (%)",
         "Dep Growth YoY (%)", "FHLB / Assets (%)", "Liquid / Assets (%)",
@@ -280,7 +317,7 @@ display_cols = (
     ]
     if is_demand
     else [
-        "FDIC Cert", "Bank Name", "State", "Capital Framework", "Assets ($M)", "Deposits ($M)",
+        "FDIC Cert", "Bank Name", "State", "Capital Framework", "Open Orders", "Order Agency", "Assets ($M)", "Deposits ($M)",
         "Loans / Dep (%)", "Liquid / Assets (%)", "Total Reciprocal ($M)",
         "Reciprocal / Dep (%)", "Brokered Recip ($M)", "Brokered ($M)",
         "Brokered / Dep (%)", "Cost of Dep (%)", "FHLB / Assets (%)",
@@ -333,6 +370,11 @@ def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
     styles.loc[is_cblr & (lev <= 8.5), "Tier 1 Lev (%)"] = moderate
     styles.loc[is_cblr & (lev <= 8.0), "Tier 1 Lev (%)"] = severe
 
+    if "Open Orders" in df.columns:
+        eo = pd.to_numeric(df["Open Orders"], errors="coerce")
+        styles.loc[eo > 0, "Open Orders"] = severe
+        styles.loc[eo > 0, "Order Agency"] = severe
+
     tx = pd.to_numeric(df["Texas Ratio (%)"], errors="coerce")
     styles.loc[tx > TEXAS_RATIO_WATCH, "Texas Ratio (%)"] = moderate
     styles.loc[tx > TEXAS_RATIO_SEVERE, "Texas Ratio (%)"] = severe
@@ -348,7 +390,7 @@ def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
 
 
 fmt_map = {
-    "Assets ($M)": "{:,.1f}", "Deposits ($M)": "{:,.1f}", "Loans / Dep (%)": "{:.1f}",
+    "Open Orders": "{:.0f}", "Assets ($M)": "{:,.1f}", "Deposits ($M)": "{:,.1f}", "Loans / Dep (%)": "{:.1f}",
     "Funding Gap ($M)": "{:,.1f}", "Brokered ($M)": "{:,.1f}", "Brokered / Dep (%)": "{:.1f}",
     "Brok. Mat ≤1Y ($M)": "{:,.1f}", "Total Reciprocal ($M)": "{:,.1f}", "Brokered Recip ($M)": "{:,.1f}",
     "Reciprocal / Dep (%)": "{:.1f}", "Cost of Dep (%)": "{:.2f}", "Dep Growth YoY (%)": "{:.1f}",
