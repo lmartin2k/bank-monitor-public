@@ -6,7 +6,13 @@ Public Repository Edition (`bank-monitor-public`):
     charter corporate structures using `public_monitor.db`.
   - Contains ZERO proprietary scoring columns (100% public FFIEC Call Report, FR Y-9C/Y-9LP,
     FDIC BankFind, and OCC/FDIC/FRB/State enforcement metadata).
-  - Includes all v3 upgrades:
+  - Includes v7 Option A Institutional Tear Sheet & CAMELS alignment:
+      * Subtab 1 features the Charcoal Entity Ribbon, 6-card public KPI strip, live
+        12-row Peer-Percentile Scorecard (P0-P100 ProgressColumn vs. asset tier median),
+        12Q Risk & Capital + Margin & Profitability charts, and Active Orders summary.
+      * Exact C -> A -> M -> E -> L -> S subtab order with Efficiency/Op. Leverage in M
+        and NDFI Funded vs. Unused Commitments in L.
+  - Preserves all core public capabilities:
       1. Clean `st.session_state` entity selector + entity-scoped widget keys so tables
          and multi-bank pickers redraw immediately on institution switch.
       2. July 1, 2026 Community Bank Leverage Ratio (CBLR 8%) final rule detection,
@@ -214,15 +220,15 @@ def fetch_enforcement_orders(
     if entity_level.upper() == "BHC":
         if rssd_id is None or rssd_id <= 0:
             return pd.DataFrame()
-        clauses.append("CAST(rssd_id AS INTEGER) = ?")
+        clauses.append("rssd_id = ?")
         params.append(int(rssd_id))
     else:
         sub_match = []
         if cert_num is not None and cert_num > 0:
-            sub_match.append("CAST(cert_number AS INTEGER) = ?")
+            sub_match.append("cert_number = ?")
             params.append(int(cert_num))
         if rssd_id is not None and rssd_id > 0:
-            sub_match.append("CAST(rssd_id AS INTEGER) = ?")
+            sub_match.append("rssd_id = ?")
             params.append(int(rssd_id))
         if not sub_match:
             return pd.DataFrame()
@@ -440,11 +446,61 @@ if selected_parent_rssd:
         meta_bits.append(f"**LEI:** `{bhc_rec['lei']}`")
     meta_bits.append(f"**Structure:** {struct_badge}")
     st.info(" &nbsp;|&nbsp; ".join(meta_bits))
+
+    # One-click bidirectional navigation between Parent BHC and linked Bank Subsidiaries
+    if entity_type == "BANK":
+        bhc_target_lbl = next(
+            (k for k, (et, pid_k, _) in entity_lookup.items() if et == "BHC" and pid_k == selected_parent_rssd),
+            None,
+        )
+        if bhc_target_lbl:
+            nav_c1, nav_c2 = st.columns([3.0, 1.4], vertical_alignment="center")
+            with nav_c1:
+                st.caption(
+                    f"Viewing subsidiary bank charter under **{bhc_name}** (RSSD #{selected_parent_rssd}). "
+                    "Both Parent BHC (FR Y-9C / Y-9LP & FRB Orders) and Bank 12Q tabs are loaded below."
+                )
+            with nav_c2:
+                if st.button(f"🏢 Focus Parent BHC: {bhc_name[:26]}", key=f"pub_jump_bhc_{selected_parent_rssd}_{selected_bank_rssd}", width="stretch"):
+                    st.session_state["dossier_selected_entity"] = bhc_target_lbl
+                    st.session_state["dossier_unified_select"] = bhc_target_lbl
+                    st.rerun()
+    elif entity_type == "BHC" and not family_banks.empty:
+        sub_jump_map = {}
+        for _, frow in family_banks.iterrows():
+            f_rid = int(frow["rssd_id"])
+            b_lbl = next(
+                (k for k, (et, _, rid_k) in entity_lookup.items() if et == "BANK" and rid_k == f_rid),
+                None,
+            )
+            if b_lbl:
+                sub_jump_map[f"{frow['bank_name']} (Cert #{int(float(frow['cert_number'])) if pd.notna(frow['cert_number']) else 'N/A'})"] = b_lbl
+        if sub_jump_map:
+            jc1, jc2 = st.columns([2.8, 1.2], vertical_alignment="bottom")
+            with jc1:
+                chosen_jump = st.selectbox(
+                    "Quick-Jump to Linked Bank Subsidiary Dossier",
+                    list(sub_jump_map.keys()),
+                    key=f"pub_quick_jump_sub_{selected_parent_rssd}",
+                )
+            with jc2:
+                if st.button("🏦 Open Bank Dossier", key=f"pub_btn_jump_sub_{selected_parent_rssd}", width="stretch"):
+                    target_b = sub_jump_map[chosen_jump]
+                    st.session_state["dossier_selected_entity"] = target_b
+                    st.session_state["dossier_unified_select"] = target_b
+                    st.rerun()
 else:
-    st.info(
-        "**Independent Depository Institution** — No Top-Tier Bank Holding Company. "
-        "All capital, liquidity, and earnings reside at the bank charter level."
-    )
+    linked_total = int((banks_list["parent_rssd_id"].fillna(0) > 0).sum())
+    if linked_total == 0:
+        st.warning(
+            "**BHC Linkage Notice:** `banks.parent_rssd_id` is currently unpopulated (0 linked charters in DB). "
+            "Run `fix_bank_bhc_links.py` on `public_monitor.db` to restore Parent BHC ↔ Bank Subsidiary links."
+        )
+    else:
+        st.info(
+            "**Independent Depository Institution** — No Top-Tier Bank Holding Company. "
+            "All capital, liquidity, and earnings reside at the bank charter level."
+        )
 
 show_notes = st.toggle(
     "Show 'What This Unlocks' Chart Insights", value=True, key="t2_show_notes"
@@ -469,11 +525,18 @@ def metric_status(val: float, watch_fn, severe_fn) -> tuple[str, str]:
 # TOP-LEVEL DOSSIER TABS (ADAPTIVE TO STRUCTURE)
 # ==========================================
 if selected_parent_rssd:
-    tab_bhc, tab_bridge, tab_bank = st.tabs([
-        "🏢 1. Parent Holding Company (FR Y-9C / Y-9LP — LFI)",
-        "🔗 2. Parent-to-Subsidiary Bridge",
-        f"🏦 3. Bank Subsidiary 12Q ({len(family_banks)} Charter{'s' if len(family_banks) != 1 else ''})",
-    ])
+    if entity_type == "BANK":
+        tab_bank, tab_bhc, tab_bridge = st.tabs([
+            f"🏦 1. Bank Subsidiary 12Q ({len(family_banks)} Charter{'s' if len(family_banks) != 1 else ''})",
+            "🏢 2. Parent Holding Company (FR Y-9C / Y-9LP — LFI)",
+            "🔗 3. Parent-to-Subsidiary Bridge",
+        ])
+    else:
+        tab_bhc, tab_bridge, tab_bank = st.tabs([
+            "🏢 1. Parent Holding Company (FR Y-9C / Y-9LP — LFI)",
+            "🔗 2. Parent-to-Subsidiary Bridge",
+            f"🏦 3. Bank Subsidiary 12Q ({len(family_banks)} Charter{'s' if len(family_banks) != 1 else ''})",
+        ])
 else:
     (tab_bank,) = st.tabs(["🏦 Bank 12-Quarter CAMELS Trajectory"])
     tab_bhc = None
@@ -519,7 +582,7 @@ if tab_bhc is not None:
                        {safe_col_sql(bhc_cols, "bhc_adj_tce_ratio", "bhc_adj_tce_ratio * 100")} AS bhc_adj_tce_pct,
                        {safe_col_sql(bhc_cols, "parent_cash", "parent_cash / 1000.0")} AS parent_cash_m
                 FROM bhc_quarterly_metrics
-                WHERE CAST(parent_rssd_id AS INTEGER) = ?
+                WHERE parent_rssd_id = ?
                 ORDER BY report_date ASC
                 """,
                 (selected_parent_rssd,),
@@ -643,7 +706,7 @@ if tab_bhc is not None:
                             (DOUBLE_LEVERAGE_WATCH, "120% Fed Watch", "dash", SLATE_BLUE),
                             (DOUBLE_LEVERAGE_SEVERE, "135% Severe", "dot", "#B91C1C"),
                         ],
-                        note="Equity-only Schedule PC-A Double Leverage > 120% indicates parent-level debt is funding subsidiary equity—creating fixed debt-service obligations dependent on bank dividends.",
+                        note="Double Leverage > 120% indicates parent-level debt is funding subsidiary equity—creating fixed debt-service obligations dependent on bank dividends.",
                         show_notes=show_notes,
                     )
                 with c_liq2:
@@ -657,10 +720,31 @@ if tab_bhc is not None:
                         note="Tests Federal Reserve 'Source of Strength' capacity—how long the parent can service debt without upstream bank dividends.",
                         show_notes=show_notes,
                     )
+                plot_box(
+                    bhc_hist,
+                    "div_reliance_pct",
+                    "Parent Liquidity Dependence: Subsidiary Dividend Reliance (%)",
+                    "Dividend Reliance (%)",
+                    PASTEL_PRIMARY_PALETTE[2],
+                    [(80.0, "80% Watch", "dash", SLATE_BLUE), (100.0, "100% Full Reliance", "dot", "#B91C1C")],
+                    note="Measures parent-company cash-flow reliance on upstream bank subsidiary dividends to fund parent debt service and operating expenses.",
+                    show_notes=show_notes,
+                )
 
             with lfi_gov:
                 g1, g2 = st.columns(2)
                 with g1:
+                    plot_box(
+                        bhc_hist,
+                        "efficiency_pct",
+                        "Consolidated Efficiency Ratio (%)",
+                        "Efficiency (%)",
+                        PASTEL_PRIMARY_PALETTE[2],
+                        [(EFFICIENCY_STRONG, "65% Strong", "dash", SLATE_BLUE), (EFFICIENCY_WEAK, "80% Weak", "dot", "#B91C1C")],
+                        note="Enterprise-wide operational discipline across bank and non-bank subsidiaries (< 65% strong, > 80% elevated overhead).",
+                        show_notes=show_notes,
+                    )
+                with g2:
                     plot_box(
                         bhc_hist,
                         "roa_pct",
@@ -669,16 +753,6 @@ if tab_bhc is not None:
                         PASTEL_PRIMARY_PALETTE[0],
                         [(ROA_STRONG, "1.0% Strong", "dash", SLATE_BLUE)],
                         note="Tracks consolidated earnings consistency across bank and non-bank subsidiaries.",
-                        show_notes=show_notes,
-                    )
-                with g2:
-                    plot_box(
-                        bhc_hist,
-                        "div_reliance_pct",
-                        "Subsidiary Dividend Reliance (%)",
-                        "Dividend Reliance (%)",
-                        PASTEL_PRIMARY_PALETTE[2],
-                        note="Measures parent-company reliance on upstream bank subsidiary dividends to fund parent expenses and shareholder payouts.",
                         show_notes=show_notes,
                     )
 
@@ -713,25 +787,26 @@ if tab_bhc is not None:
                 role_flt = "AND COALESCE(record_role, 'Primary') != 'Termination'" if "record_role" in ea_cols else ""
                 ea_roster_join = f"""
                 LEFT JOIN (
-                    SELECT CAST(cert_number AS INTEGER) AS cert_num,
+                    SELECT cert_number AS cert_num,
                            COUNT(*) AS open_orders
                     FROM enforcement_actions
                     WHERE UPPER(status) = 'OPEN'
+                      AND cert_number IS NOT NULL
                       AND UPPER(COALESCE(entity_level, 'Bank')) = 'BANK'
                       {role_flt}
-                    GROUP BY CAST(cert_number AS INTEGER)
-                ) ea ON CAST(b.cert_number AS INTEGER) = ea.cert_num
+                    GROUP BY cert_number
+                ) ea ON b.cert_number = ea.cert_num
                 """
                 ea_roster_col = 'COALESCE(ea.open_orders, 0) AS "Open Orders",'
 
             roster_df = run_query(
                 f"""
                 WITH latest_q AS (
-                    SELECT CAST(rssd_id AS INTEGER) AS rssd_id,
+                    SELECT rssd_id AS rssd_id,
                            MAX(report_date) AS max_dt
                     FROM quarterly_metrics
-                    WHERE CAST(rssd_id AS INTEGER) IN ({rssd_placeholders})
-                    GROUP BY CAST(rssd_id AS INTEGER)
+                    WHERE rssd_id IN ({rssd_placeholders})
+                    GROUP BY rssd_id
                 )
                 SELECT b.cert_number AS "FDIC Cert",
                        b.bank_name AS "Bank Subsidiary",
@@ -747,9 +822,9 @@ if tab_bhc is not None:
                        ROUND(m.roa * 100, 2) AS "ROA (%)"
                 FROM quarterly_metrics m
                 JOIN latest_q lq
-                  ON CAST(m.rssd_id AS INTEGER) = lq.rssd_id
+                  ON m.rssd_id = lq.rssd_id
                  AND m.report_date = lq.max_dt
-                JOIN banks b ON CAST(m.rssd_id AS INTEGER) = CAST(b.rssd_id AS INTEGER)
+                JOIN banks b ON m.rssd_id = b.rssd_id
                 {ea_roster_join}
                 ORDER BY m.total_assets DESC
                 """,
@@ -808,11 +883,11 @@ if tab_bridge is not None:
                     SELECT report_date, total_assets, total_liabilities, total_equity,
                            total_deposits, total_loans
                     FROM bhc_quarterly_metrics
-                    WHERE CAST(parent_rssd_id AS INTEGER) = ?
+                    WHERE parent_rssd_id = ?
                       AND report_date IN (
                           SELECT DISTINCT report_date
                           FROM quarterly_metrics
-                          WHERE CAST(rssd_id AS INTEGER) IN ({rssd_placeholders})
+                          WHERE rssd_id IN ({rssd_placeholders})
                       )
                     ORDER BY report_date DESC
                     LIMIT 1
@@ -834,7 +909,7 @@ if tab_bridge is not None:
                            SUM(total_deposits) AS total_deposits,
                            SUM(total_loans) AS total_loans
                     FROM quarterly_metrics
-                    WHERE CAST(rssd_id AS INTEGER) IN ({rssd_placeholders})
+                    WHERE rssd_id IN ({rssd_placeholders})
                       AND report_date = ?
                     """,
                     rssd_ids_tuple + (b_q,),
@@ -927,7 +1002,7 @@ with tab_bank:
         avail_cols,
         "adj_tce_ratio",
         "adj_tce_ratio * 100",
-        "((total_equity + COALESCE(total_unrealized_gl, 0)) / NULLIF(total_assets, 0)) * 100",
+        "((COALESCE(tangible_equity, total_equity) + 0.79 * COALESCE(htm_unrealized_gl, 0)) / NULLIF(total_assets - COALESCE(intangible_assets, 0), 0)) * 100",
     )
     liq_unins_expr = safe_col_sql(
         avail_cols,
@@ -939,6 +1014,7 @@ with tab_bank:
     hist = run_query(
         f"""
         SELECT report_date,
+               {safe_col_sql(avail_cols, "asset_tier", "asset_tier", "'All'")} AS asset_tier,
                {safe_col_sql(avail_cols, "is_cblr_bank", "is_cblr_bank")} AS is_cblr_bank,
                total_assets / 1000.0 AS assets_m,
                total_liabilities / 1000.0 AS liabilities_m,
@@ -960,6 +1036,10 @@ with tab_bank:
                tier1_leverage_ratio * 100 AS leverage_pct,
                {tce_expr} AS tce_pct,
                {adj_tce_expr} AS adj_tce_pct,
+               {safe_col_sql(avail_cols, "adj_tce_pretax_ratio", "adj_tce_pretax_ratio * 100")} AS adj_tce_pretax_pct,
+               {safe_col_sql(avail_cols, "aoci_opt_out", "aoci_opt_out")} AS aoci_opt_out,
+               {safe_col_sql(avail_cols, "pledged_sec_ratio", "pledged_sec_ratio * 100")} AS pledged_sec_pct,
+               {safe_col_sql(avail_cols, "unenc_liq_to_uninsured", "unenc_liq_to_uninsured * 100")} AS unenc_liq_unins_pct,
                texas_ratio * 100 AS texas_pct,
                npa_to_assets * 100 AS npa_pct,
                {safe_col_sql(avail_cols, "nco_rate", "nco_rate * 100")} AS nco_pct,
@@ -997,7 +1077,7 @@ with tab_bank:
                (res_1_4_mortgages / NULLIF(total_assets, 0)) * 100 AS res_1_4_pct,
                (rmbs_securities / NULLIF(total_assets, 0)) * 100 AS rmbs_pct
         FROM quarterly_metrics
-        WHERE CAST(rssd_id AS INTEGER) = ?
+        WHERE rssd_id = ?
         ORDER BY report_date ASC
         """,
         (active_rssd,),
@@ -1008,7 +1088,7 @@ with tab_bank:
         st.stop()
 
     for col in hist.columns:
-        if col != "report_date":
+        if col not in ("report_date", "asset_tier"):
             hist[col] = pd.to_numeric(hist[col], errors="coerce").astype("float64")
 
     latest = hist.iloc[-1]
@@ -1030,76 +1110,256 @@ with tab_bank:
         else 0
     )
 
-    sub_ov, sub_c, sub_a, sub_e, sub_l, sub_s, sub_mgmt = st.tabs([
-        "1. Overview & 5-Gate Scorecard",
+    sub_ov, sub_c, sub_a, sub_mgmt, sub_e, sub_l, sub_s = st.tabs([
+        "1. Summary Tear Sheet (Peer-Percentile)",
         "2. C — Capital Adequacy (2026 CBLR / Basel III)",
         "3. A — Asset Quality & CRE",
-        "4. E — Earnings & Efficiency",
-        "5. L — Liquidity & Funding",
-        "6. S — Sensitivity to Market Risk",
-        f"7. M — Management & Consent Orders ({open_orders_cnt} Open)" if open_orders_cnt > 0 else "7. M — Management & Consent Orders",
+        f"4. M — Management & Consent Orders ({open_orders_cnt} Open)" if open_orders_cnt > 0 else "4. M — Management & Consent Orders",
+        "5. E — Earnings",
+        "6. L — Liquidity & Funding",
+        "7. S — Sensitivity to Market Risk",
     ])
 
     with sub_ov:
         cert_disp = active_cert if active_cert is not None else "N/A"
-        st.markdown(
-            f"**Bank Subsidiary:** {bank_meta['bank_name']} &nbsp;|&nbsp; **FDIC Cert:** #{cert_disp}"
-            f" &nbsp;|&nbsp; **RSSD ID:** {active_rssd} &nbsp;|&nbsp; **State:** {bank_meta['state'] or 'N/A'}"
-            f" &nbsp;|&nbsp; **Supervisor:** {charter_desc}"
-            f" &nbsp;|&nbsp; **Capital Regime:** `{cap_info['framework']}` ({cap_info['pca_status']})"
-        )
+        opt_v = latest.get("aoci_opt_out")
+        opt_txt = "AOCI Opt-Out" if opt_v == 1.0 else ("Incl. AOCI" if opt_v == 0.0 else "")
+        opt_bit = f" · {opt_txt}" if opt_txt else ""
+        parent_crumb = f"PARENT BHC: {bhc_name} (RSSD #{active_parent_pid})  ▸  " if active_parent_pid else "INDEPENDENT CHARTER  ▸  "
 
+        _a_m = float(latest["assets_m"]) if pd.notna(latest.get("assets_m")) else 0.0
+        if _a_m >= 100_000.0:
+            _peer_where, tier_val = "total_assets >= 100000000.0", "Large / G-SIB (>$100B)"
+        elif _a_m >= 10_000.0:
+            _peer_where, tier_val = "(total_assets >= 10000000.0 AND total_assets < 100000000.0)", "Regional ($10B-$100B)"
+        elif _a_m >= 1_000.0:
+            _peer_where, tier_val = "(total_assets >= 1000000.0 AND total_assets < 10000000.0)", "Mid-Community ($1B-$10B)"
+        else:
+            _peer_where, tier_val = "total_assets < 1000000.0", "Small Community (<$1B)"
+
+        ord_pills = ""
+        if open_orders_cnt > 0:
+            ord_pills += f"<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.72rem;font-weight:700;margin-right:4px;'>{open_orders_cnt} OPEN BANK ORDER</span>"
+        if open_parent_frb_cnt > 0:
+            ord_pills += f"<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.72rem;font-weight:700;'>{open_parent_frb_cnt} OPEN FRB BHC ORDER</span>"
+        if not ord_pills:
+            ord_pills = "<span style='background:#DCFCE7;color:#166534;padding:2px 7px;border-radius:3px;font-size:0.72rem;font-weight:700;'>0 OPEN ORDERS</span>"
+
+        # Option A Dark Charcoal Entity Ribbon Header (100% Public Metadata)
         st.markdown(
-            f'<div class="sla-focal-label">5 Key Regulatory Indicators ({latest["report_date"]})</div>',
+            f"""
+            <div style="background:#1D262F;color:#FFFFFF;padding:11px 15px;border-radius:6px;margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                    <span style="font-size:0.70rem;color:#9EB0BE;font-weight:700;letter-spacing:0.04em;">{parent_crumb}BANK SUBSIDIARY</span>
+                    <span>{ord_pills}</span>
+                </div>
+                <div style="font-size:1.25rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
+                    {bank_meta['bank_name']} <span style="font-size:0.86rem;font-weight:400;color:#B0BEC5;">— FDIC Cert #{cert_disp} · RSSD #{active_rssd} · {bank_meta['state'] or 'US'}</span>
+                </div>
+                <div style="font-size:0.78rem;color:#DCE5EC;margin-top:2px;">
+                    Supervisor: <strong>{charter_desc}</strong> &nbsp;|&nbsp;
+                    Capital Regime: <strong>{cap_info['framework']}{opt_bit}</strong> ({cap_info['pca_status']}) &nbsp;|&nbsp;
+                    Tier: <strong>{tier_val}</strong> &nbsp;|&nbsp; Period: <strong>{latest['report_date']}</strong>
+                </div>
+            </div>
+            """,
             unsafe_allow_html=True,
         )
-        t1, t2, t3, t4, t5 = st.columns(5)
-        tx_lbl, tx_col = metric_status(latest["texas_pct"], lambda x: x > TEXAS_RATIO_WATCH, lambda x: x > TEXAS_RATIO_SEVERE)
-        t1.metric("1. Texas Ratio", fmt_pct(latest["texas_pct"], 1), tx_lbl, delta_color=tx_col)
 
+        # Option A 6-Card Public Executive KPI Strip
+        k1, k2, k3, k4, k5, k6 = st.columns(6)
+        k1.metric(
+            "Total Assets",
+            f"${latest['assets_m'] / 1000.0:,.2f} B" if latest["assets_m"] >= 1000 else f"${latest['assets_m']:,.1f} M",
+            f"Dep: ${latest['deposits_m'] / 1000.0:,.2f}B" if latest["deposits_m"] >= 1000 else f"Dep: ${latest['deposits_m']:,.1f}M",
+            delta_color="off",
+        )
         if cap_info["is_cblr"]:
             buf = cap_info["buffer_bps"]
-            flr = cap_info["floor_pct"]
-            lev_lbl = f"{buf:+.0f} bps vs {flr:.0f}% CBLR" if pd.notna(buf) else str(cap_info["framework"])
-            lev_col = "normal" if (pd.notna(buf) and buf > 0) else "inverse"
-            t2.metric("2. CBLR Tier 1 Leverage", fmt_pct(latest["leverage_pct"], 2), lev_lbl, delta_color=lev_col)
+            k2.metric(
+                "CBLR Tier 1 Lev",
+                fmt_pct(latest["leverage_pct"], 2),
+                f"{buf:+.0f} bps vs {cap_info['floor_pct']:.0f}%" if pd.notna(buf) else None,
+                delta_color="normal" if (pd.notna(buf) and buf > 0) else "inverse",
+            )
         else:
-            lev_lbl, lev_col = metric_status(latest["leverage_pct"], lambda x: x < PCA_T1_LEV_WELL_CAP, lambda x: x < PCA_T1_LEV_UNDERCAP)
-            t2.metric("2. Tier 1 Leverage", fmt_pct(latest["leverage_pct"], 2), lev_lbl, delta_color=lev_col)
+            k2.metric("CET1 / T1 Lev", fmt_pct(latest["cet1_pct"], 2), f"Lev {fmt_pct(latest['leverage_pct'], 2)}", delta_color="off")
 
-        npa_lbl, npa_col = metric_status(latest["npa_pct"], lambda x: x > NPA_TO_ASSETS_WATCH, lambda x: x > NPA_TO_ASSETS_SEVERE)
-        t3.metric("3. Noncurrent / Assets", fmt_pct(latest["npa_pct"], 2), npa_lbl, delta_color=npa_col)
-        cre_lbl, cre_col = metric_status(latest["cre_pct"], lambda x: x > CRE_CAP_WATCH, lambda x: x > CRE_CAP_GUIDANCE)
-        t4.metric("4. CRE / Capital", fmt_pct(latest["cre_pct"], 0), cre_lbl, delta_color=cre_col)
-        unrl_lbl, unrl_col = metric_status(latest["unrl_gl_cet1_pct"], lambda x: x < UNRL_GL_CET1_WATCH, lambda x: x < UNRL_GL_CET1_SEVERE)
-        t5.metric("5. Unrl G/L / CET1", fmt_pct(latest["unrl_gl_cet1_pct"], 1), unrl_lbl, delta_color=unrl_col)
+        atce_lbl, atce_col = metric_status(latest["adj_tce_pct"], lambda x: x < 7.0, lambda x: x < 5.0)
+        k3.metric("Adj. TCE (After-Tax)", fmt_pct(latest["adj_tce_pct"], 2), atce_lbl, delta_color=atce_col)
 
-        k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric("Total Assets", f"${latest['assets_m']:,.1f} M")
-        k2.metric("Total Liabilities", f"${latest['liabilities_m']:,.1f} M")
-        k3.metric("Total Equity", f"${latest['equity_m']:,.1f} M")
-        k4.metric("Total Deposits", f"${latest['deposits_m']:,.1f} M")
-        k5.metric("Annualized ROA", fmt_pct(latest["roa_pct"], 2))
-        k6.metric("Annualized NIM", fmt_pct(latest["nim_pct"], 2))
+        tx_lbl, tx_col = metric_status(latest["texas_pct"], lambda x: x > TEXAS_RATIO_WATCH, lambda x: x > TEXAS_RATIO_SEVERE)
+        k4.metric("Texas Ratio", fmt_pct(latest["texas_pct"], 1), tx_lbl, delta_color=tx_col)
 
-        c1, c2 = st.columns(2)
-        with c1:
+        lu_val = latest.get("liq_unins_pct")
+        lu_lbl, lu_col = metric_status(lu_val, lambda x: x < 100.0, lambda x: x < 50.0)
+        k5.metric(
+            "Liq / Uninsured",
+            fmt_pct(lu_val, 0),
+            f"Unenc: {fmt_pct(latest.get('unenc_liq_unins_pct'), 0)}" if pd.notna(latest.get("unenc_liq_unins_pct")) else lu_lbl,
+            delta_color=lu_col if pd.isna(latest.get("unenc_liq_unins_pct")) else "off",
+        )
+        k6.metric("ROA / NIM", fmt_pct(latest["roa_pct"], 2), f"NIM {fmt_pct(latest['nim_pct'], 2)}", delta_color="off")
+
+        # Live Peer-Tier Cohort Distribution (100% Public Call Report Ratios via SARGable total_assets bracket)
+        peer_cohort = run_query(
+            f"""
+            SELECT texas_ratio * 100 AS texas_pct,
+                   tier1_leverage_ratio * 100 AS leverage_pct,
+                   {adj_tce_expr} AS adj_tce_pct,
+                   npa_to_assets * 100 AS npa_pct,
+                   cre_to_tier1_plus_acl * 100 AS cre_pct,
+                   {unrl_cet1_expr} AS unrl_gl_cet1_pct,
+                   {liq_unins_expr} AS liq_unins_pct,
+                   uninsured_ratio * 100 AS uninsured_pct,
+                   loans_to_deposits * 100 AS ltd_pct,
+                   roa * 100 AS roa_pct,
+                   nim * 100 AS nim_pct,
+                   {safe_col_sql(avail_cols, "efficiency_ratio", "efficiency_ratio * 100")} AS efficiency_pct
+            FROM quarterly_metrics
+            WHERE report_date = ?
+              AND {_peer_where}
+            """,
+            (str(latest["report_date"]),),
+        )
+        prior_row = hist.iloc[-2] if len(hist) >= 2 else None
+
+        def _peer_stats(col_name: str, val: float, higher_is_better: bool) -> tuple[float, float]:
+            if peer_cohort.empty or col_name not in peer_cohort.columns or pd.isna(val):
+                return float("nan"), float("nan")
+            s = pd.to_numeric(peer_cohort[col_name], errors="coerce").dropna()
+            if s.empty:
+                return float("nan"), float("nan")
+            med = float(s.median())
+            pct = float((s <= val).mean() * 100.0) if higher_is_better else float((s >= val).mean() * 100.0)
+            return med, pct
+
+        def _qoq_str(col_name: str, val: float, unit: str = "pp") -> str:
+            if prior_row is None or pd.isna(val) or pd.isna(prior_row.get(col_name)):
+                return "—"
+            diff = float(val) - float(prior_row[col_name])
+            if unit == "bp":
+                return f"{diff * 100.0:+.0f}bp"
+            return f"{diff:+.1f}pp"
+
+        def _flag_label(val: float, w_fn, s_fn, c_fn=None) -> str:
+            if pd.isna(val):
+                return "N/A"
+            if c_fn and c_fn(val):
+                return "CRITICAL"
+            if s_fn(val):
+                return "SEVERE"
+            if w_fn(val):
+                return "WATCH"
+            return "OK"
+
+        lev_flag = (
+            _flag_label(latest["leverage_pct"], lambda x: x <= 8.5, lambda x: x <= cap_info["floor_pct"], lambda x: x <= CBLR_GRACE_FLOOR)
+            if cap_info["is_cblr"]
+            else _flag_label(latest["leverage_pct"], lambda x: x < 5.0, lambda x: x < 4.0, lambda x: x <= 2.0)
+        )
+        sc_specs = [
+            ("Texas Ratio (NPAs / TCE+ACL)", "texas_pct", "{:.1f}%", False, "pp", _flag_label(latest["texas_pct"], lambda x: x > 50, lambda x: x > 100)),
+            ("Tier 1 Leverage Ratio", "leverage_pct", "{:.2f}%", True, "bp", lev_flag),
+            ("Adj. TCE (After-Tax HTM)", "adj_tce_pct", "{:.2f}%", True, "bp", _flag_label(latest["adj_tce_pct"], lambda x: x < 7.0, lambda x: x < 5.0, lambda x: x <= 0.0)),
+            ("Noncurrent Assets / Assets", "npa_pct", "{:.2f}%", False, "bp", _flag_label(latest["npa_pct"], lambda x: x > 2.0, lambda x: x > 5.0)),
+            ("CRE / (Tier 1 + ACL) [FIL-104]", "cre_pct", "{:.0f}%", False, "pp", _flag_label(latest["cre_pct"], lambda x: x > 250, lambda x: x > 300)),
+            ("Unrealized AFS+HTM / CET1", "unrl_gl_cet1_pct", "{:.1f}%", True, "pp", _flag_label(latest["unrl_gl_cet1_pct"], lambda x: x < -25, lambda x: x < -50, lambda x: x <= -100)),
+            ("Run Coverage: Liq / Uninsured", "liq_unins_pct", "{:.0f}%", True, "pp", _flag_label(latest["liq_unins_pct"], lambda x: x < 100, lambda x: x < 50)),
+            ("Uninsured / Total Deposits", "uninsured_pct", "{:.1f}%", False, "pp", _flag_label(latest["uninsured_pct"], lambda x: x > 40, lambda x: x > 50)),
+            ("Loans-to-Deposits Ratio", "ltd_pct", "{:.1f}%", False, "pp", _flag_label(latest["ltd_pct"], lambda x: x > 90, lambda x: x > 100)),
+            ("Annualized ROA (UBPR)", "roa_pct", "{:.2f}%", True, "bp", _flag_label(latest["roa_pct"], lambda x: x < 0.50, lambda x: x < 0.0)),
+            ("Annualized NIM (UBPR)", "nim_pct", "{:.2f}%", True, "bp", _flag_label(latest["nim_pct"], lambda x: x < 2.25, lambda x: x < 1.50)),
+            ("Efficiency Ratio (Cash)", "efficiency_pct", "{:.1f}%", False, "pp", _flag_label(latest["efficiency_pct"], lambda x: x > 65, lambda x: x > 80)),
+        ]
+
+        sc_rows = []
+        for m_lbl, col_k, fstr, hib, q_unit, flg in sc_specs:
+            val = latest.get(col_k)
+            p_med, p_pct = _peer_stats(col_k, val, hib)
+            sc_rows.append({
+                "Supervisory Metric": m_lbl,
+                "Current": fstr.format(val) if pd.notna(val) else "—",
+                "Peer Med": fstr.format(p_med) if pd.notna(p_med) else "—",
+                "Peer Strength": round(p_pct, 0) if pd.notna(p_pct) else None,
+                "QoQ Δ": _qoq_str(col_k, val, q_unit),
+                "Flag": flg,
+            })
+        sc_df = pd.DataFrame(sc_rows)
+
+        # Option A 2-Column Tear-Sheet Grid: Left = Peer-Percentile Scorecard | Right = 12Q Risk + Margin + Orders
+        ts_left, ts_right = st.columns([1.15, 1.0], gap="medium")
+
+        with ts_left:
+            st.markdown(f"#### Supervisory &amp; Peer-Percentile Scorecard *(vs. `{tier_val}` Median)*")
+            st.dataframe(
+                sc_df,
+                key=f"pub_dossier_peer_sc_{active_rssd}_{latest['report_date']}",
+                width="stretch",
+                height=460,
+                hide_index=True,
+                column_config={
+                    "Peer Strength": st.column_config.ProgressColumn(
+                        "Peer %ile (100=Strong)",
+                        help="Percentile rank within the bank's asset tier where 100 = strongest/safest.",
+                        min_value=0,
+                        max_value=100,
+                        format="P%.0f",
+                    ),
+                },
+            )
+            st.caption(
+                f"Unencumbered Liq / Unins: **{fmt_pct(latest.get('unenc_liq_unins_pct'), 0)}** "
+                f"(Pledged Sec: **{fmt_pct(latest.get('pledged_sec_pct'), 0)}**) &nbsp;|&nbsp; "
+                f"Pre-Tax HTM Adj. TCE Bound: **{fmt_pct(latest.get('adj_tce_pretax_pct'), 2)}**"
+            )
+
+        with ts_right:
             plot_multi_box(
                 hist,
                 {
                     "texas_pct": "Texas Ratio (%)",
-                    "leverage_pct": "Tier 1 Leverage (%)",
-                    "npa_pct": "Noncurrent / Assets (%)",
-                    "unrl_gl_cet1_pct": "Unrl G/L / CET1 (%)",
                     "uninsured_pct": "Uninsured Dep (%)",
+                    "leverage_pct": "Tier 1 Leverage (%)",
                 },
-                "Core Supervisory & Funding Trajectory (%)",
+                "Trailing 12Q Risk & Capital Trajectory (%)",
                 "Percentage (%)",
                 refs=[(0.0, "", "dot", BORDER_GREY)],
                 note=CHART_NOTES["overview_5gate"],
-                show_notes=show_notes,
+                show_notes=False,
             )
-        with c2:
+            plot_multi_box(
+                hist,
+                {
+                    "nim_pct": "Annualized NIM (%)",
+                    "cod_pct": "Cost of Deposits (%)",
+                    "roa_pct": "Annualized ROA (%)",
+                },
+                "Trailing 12Q Margin, Funding Cost & ROA (%)",
+                "Rate (%)",
+                refs=[(0.0, "", "dot", BORDER_GREY)],
+                note=CHART_NOTES["nim_cod"],
+                show_notes=False,
+            )
+
+            # Compact Active Enforcement Summary Card
+            if open_orders_cnt > 0 or open_parent_frb_cnt > 0:
+                lines_ea = []
+                if not bank_orders.empty:
+                    for _, er in bank_orders[bank_orders["Status"].str.upper() == "OPEN"].head(2).iterrows():
+                        lines_ea.append(f"• <strong>Bank / {er['Agency']}</strong>: {er['Consent Order']} — <em>{str(er['Thematic Summary'])[:70]}</em>")
+                if not parent_bhc_orders.empty:
+                    for _, er in parent_bhc_orders[parent_bhc_orders["Status"].str.upper() == "OPEN"].head(2).iterrows():
+                        lines_ea.append(f"• <strong>Parent BHC / {er['Agency']}</strong>: {er['Consent Order']} — <em>{str(er['Thematic Summary'])[:70]}</em>")
+                st.markdown(
+                    f"<div style='background:#FEF2F2;border-left:4px solid #B91C1C;padding:8px 10px;border-radius:4px;font-size:0.79rem;color:#1F2937;'>"
+                    f"<strong style='color:#991B1B;'>Active Formal Enforcement Orders:</strong><br/>{'<br/>'.join(lines_ea)}</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.success("CLEAR: 0 open Bank or Parent Holding Company formal enforcement orders on file.")
+
+        with st.expander("Balance Sheet Trajectory ($ Millions) — Assets, Liabilities, Deposits & Equity", expanded=False):
             plot_multi_box(
                 hist,
                 {
@@ -1137,7 +1397,7 @@ with tab_bank:
                 {
                     "leverage_pct": "CBLR Tier 1 Leverage Ratio (%)",
                     "tce_pct": "Tangible Common Equity / Assets (%)",
-                    "adj_tce_pct": "Adjusted TCE (incl. Unrl G/L, %)",
+                    "adj_tce_pct": "Adj. TCE (After-Tax HTM, %)",
                 },
                 "CBLR Community Bank Leverage & Mark-to-Market Tangible Equity (%)",
                 "Ratio (%)",
@@ -1154,7 +1414,7 @@ with tab_bank:
                 {
                     "total_rbc_pct": "Total Risk-Based Capital (%)",
                     "cet1_pct": "Reported CET1 (%)",
-                    "adj_cet1_pct": "Adjusted CET1 (incl. Unrl G/L, %)",
+                    "adj_cet1_pct": "Adjusted CET1 (incl. AOCI + After-Tax HTM, %)",
                     "leverage_pct": "Tier 1 Leverage (%)",
                 },
                 "Regulatory Capital Stack (%)",
@@ -1171,16 +1431,23 @@ with tab_bank:
                 hist,
                 {
                     "tce_pct": "Tangible Common Equity (TCE / Tangible Assets, %)",
-                    "adj_tce_pct": "Mark-to-Market Adjusted TCE (incl. AFS + HTM G/L, %)",
+                    "adj_tce_pct": "After-Tax HTM Adj. TCE (21% Tax Shield, %)",
+                    "adj_tce_pretax_pct": "Pre-Tax HTM Adj. TCE (Worst-Case Bound, %)",
                 },
-                "Tangible Common Equity vs. Mark-to-Market Adjusted TCE (%)",
+                "Tangible Common Equity vs. HTM Mark-to-Market Adjusted TCE (%)",
                 "Ratio (%)",
                 refs=[
                     (7.0, "7.0% Watch", "dash", SLATE_BLUE),
                     (5.0, "5.0% Severe", "dot", "#B91C1C"),
                 ],
-                note="Deducts goodwill, other intangibles (RC-2143), and pre-tax AFS + HTM unrealized bond losses to test real mark-to-market solvency.",
+                note="GAAP equity (3210) already reflects after-tax AFS AOCI; deducts only after-tax HTM marks (0.79×) to avoid AFS double-counting. Pre-tax bound applies if a bank holds a DTA valuation allowance.",
                 show_notes=show_notes,
+            )
+            opt_val = latest.get("aoci_opt_out")
+            opt_lbl = "Yes — Opted Out (AFS Excl. from CET1)" if opt_val == 1.0 else ("No — AOCI Recognized in CET1" if opt_val == 0.0 else "Not Reported")
+            st.caption(
+                f"**AOCI Opt-Out Election (`P838`):** `{opt_lbl}` &nbsp;|&nbsp; "
+                f"*(Dec. 10, 2026 Basel III Endgame ends opt-out for Cat III/IV effective Jan. 1, 2028; optional 5-yr phase-in 2028–2032.)*"
             )
 
     with sub_a:
@@ -1194,15 +1461,14 @@ with tab_bank:
             plot_box(hist, "texas_pct", "Texas Ratio (%) — Tangible Equity + ACL", "Texas Ratio (%)", PASTEL_PRIMARY_PALETTE[1], [(TEXAS_RATIO_WATCH, "50% Watch", "dash", SLATE_BLUE), (TEXAS_RATIO_SEVERE, "100% Severe", "dot", CHARCOAL)], note=CHART_NOTES["texas_ratio"], show_notes=show_notes)
         with cr2:
             plot_box(hist, "acl_cov_pct", "Allowance for Credit Losses (ACL) / NPLs (%)", "ACL / NPL (%)", PASTEL_PRIMARY_PALETTE[4], [(ACL_NPL_FULL_COVERAGE, "100% Full", "dash", SLATE_BLUE)], note=CHART_NOTES["acl_npl"], show_notes=show_notes)
-        plot_box(hist, "cre_3yr_growth_pct", "3-Year (12Q) CRE Loan Growth (%)", "3Y CRE Growth (%)", PASTEL_PRIMARY_PALETTE[0], [(CRE_3YR_GROWTH_GUIDANCE, "50% Rapid", "dash", CHARCOAL)], note=CHART_NOTES["cre_growth_3y"], show_notes=show_notes)
-        cr5, cr6 = st.columns(2)
-        with cr5:
-            plot_multi_box(hist, {"ndfi_m": "Funded NDFI Loans ($M)", "ndfi_unused_m": "Unused NDFI Commitments ($M)"}, "NDFI Funded Loans vs. Unused Commitments ($ Millions)", "$ Millions", note=CHART_NOTES["ndfi_vol"], show_notes=show_notes)
-        with cr6:
+        cr3, cr4 = st.columns(2)
+        with cr3:
+            plot_box(hist, "cre_3yr_growth_pct", "3-Year (12Q) CRE Loan Growth (%)", "3Y CRE Growth (%)", PASTEL_PRIMARY_PALETTE[0], [(CRE_3YR_GROWTH_GUIDANCE, "50% Rapid", "dash", CHARCOAL)], note=CHART_NOTES["cre_growth_3y"], show_notes=show_notes)
+        with cr4:
             plot_box(hist, "ndfi_cap_pct", "NDFI Loans / (Tier 1 Capital + ACL) (%)", "NDFI / Cap (%)", PASTEL_PRIMARY_PALETTE[1], [(NDFI_CAP_CONCENTRATION, "100% Cap", "dash", CHARCOAL)], note=CHART_NOTES["ndfi_cap"], show_notes=show_notes)
 
         ndfi_view = st.radio(
-            "NDFI Breakdown View ($ Millions)",
+            "NDFI Credit Breakdown View ($ Millions)",
             ["Funded Loans", "Unused Commitments", "Total Exposure (Funded + Unused)"],
             horizontal=True,
             key="t2_ndfi_view",
@@ -1250,50 +1516,16 @@ with tab_bank:
             if show_notes:
                 st.caption(f"💡 {CHART_NOTES['ndfi_mix']}")
 
-    with sub_e:
-        e1, e2 = st.columns(2)
-        with e1:
-            plot_multi_box(hist, {"ppnr_pct": "PPNR / Assets (%)", "roa_pct": "Annualized ROA (%)"}, "Core Earnings Waterfall: PPNR vs. ROA (% of Assets)", "% of Assets", refs=[(PPNR_STRONG, "1.5% PPNR", "dot", SLATE_BLUE), (ROA_STRONG, "1.0% ROA", "dash", CHARCOAL), (ROA_BREAKEVEN, "0%", "dot", "#B91C1C")], note=CHART_NOTES["ppnr_roa"], show_notes=show_notes)
-        with e2:
-            plot_multi_box(hist, {"nim_pct": "Annualized NIM (%)", "cod_pct": "Cost of Deposits (%)"}, "Spread vs. Funding Cost: NIM & Cost of Deposits (%)", "Rate (%)", note=CHART_NOTES["nim_cod"], show_notes=show_notes)
-        e3, e4 = st.columns(2)
-        with e3:
-            plot_box(hist, "rotce_pct", "Return on Tangible Common Equity — ROTCE (%)", "ROTCE (%)", PASTEL_PRIMARY_PALETTE[3], [(ROTCE_STRONG, "12% Strong", "dash", SLATE_BLUE), (ROTCE_HURDLE, "8% Hurdle", "dot", CHARCOAL)], note=CHART_NOTES["rotce"], show_notes=show_notes)
-        with e4:
-            plot_box(hist, "efficiency_pct", "Efficiency Ratio (%)", "Efficiency (%)", PASTEL_PRIMARY_PALETTE[2], [(EFFICIENCY_STRONG, "65% Strong", "dash", SLATE_BLUE), (EFFICIENCY_WEAK, "80% Weak", "dot", "#B91C1C")], note=CHART_NOTES["efficiency"], show_notes=show_notes)
-        e5, e6 = st.columns(2)
-        with e5:
-            plot_box(hist, "fee_inc_pct", "Fee Income Mix (%)", "Fee Income (%)", PASTEL_PRIMARY_PALETTE[4], note=CHART_NOTES["fee_inc"], show_notes=show_notes)
-        with e6:
-            plot_box(hist, "op_lev_pct", "Operating Leverage YoY (%)", "Op. Leverage (%)", PASTEL_PRIMARY_PALETTE[2], [(0.0, "0% Positive", "dash", CHARCOAL)], note=CHART_NOTES["op_lev"], show_notes=show_notes)
-
-    with sub_l:
-        l1, l2 = st.columns(2)
-        with l1:
-            plot_multi_box(hist, {"uninsured_pct": "Uninsured Deposits (%)", "nib_pct": "NIB Deposits (%)", "brokered_pct": "Brokered Deposits (%)"}, "Deposit Franchise & Stability (% of Total Deposits)", "% of Deposits", refs=[(UNINSURED_DEP_SEVERE, "50% Uninsured", "dash", "#B91C1C"), (NIB_CORE_BENCHMARK, "20% NIB Core", "dot", SLATE_BLUE)], note=CHART_NOTES["dep_franchise"], show_notes=show_notes)
-        with l2:
-            plot_multi_box(hist, {"liquid_ratio_pct": "Liquid Assets / Assets (%)", "fhlb_assets_pct": "FHLB Advances / Assets (%)"}, "Liquidity Cushion vs. FHLB Borrowing (% of Assets)", "% of Assets", refs=[(FHLB_ASSETS_WATCH, "15% FHLB", "dash", "#B91C1C"), (LIQUID_ASSETS_THIN, "12% Thin Liq", "dot", CHARCOAL)], note=CHART_NOTES["liq_fhlb"], show_notes=show_notes)
-        l3, l4 = st.columns(2)
-        with l3:
-            plot_multi_box(hist, {"uninsured_m": "Uninsured Deposits ($M)", "liquid_m": "Liquid Assets ($M)"}, "Uninsured Deposits vs. Liquid Assets ($ Millions)", "$ Millions", note=CHART_NOTES["unins_vs_liq"], show_notes=show_notes)
-        with l4:
-            plot_box(hist, "ltd_pct", "Loans-to-Deposits Ratio (%)", "Loans / Deposits (%)", PASTEL_PRIMARY_PALETTE[2], [(LTD_STRETCH, "90% Stretch", "dash", SLATE_BLUE), (LTD_LOANED_UP, "100% Loaned-Up", "dot", CHARCOAL)], note=CHART_NOTES["ltd"], show_notes=show_notes)
-        l5, l6 = st.columns(2)
-        with l5:
-            plot_box(hist, "liq_unins_pct", "On-Balance-Sheet Run Coverage: Liquid Assets / Uninsured Deposits (%)", "Liq / Uninsured (%)", PASTEL_PRIMARY_PALETTE[0], [(100.0, "100% Full Coverage", "dash", SLATE_BLUE), (50.0, "50% Severe", "dot", "#B91C1C")], note="Measures immediate on-balance-sheet coverage of uninsured deposits using cash, Fed funds/reverse repos, U.S. Treasuries, and Agency/GSE obligations (excluding off-balance-sheet FHLB/Discount Window lines).", show_notes=show_notes)
-        with l6:
-            plot_multi_box(hist, {"repos_m": "Repos / Liabilities ($M)", "rev_repos_m": "Reverse Repos / Assets ($M)"}, "Repurchase & Reverse Repurchase Agreements ($ Millions)", "$ Millions", note=CHART_NOTES["repos"], show_notes=show_notes)
-
-    with sub_s:
-        s1, s2 = st.columns(2)
-        with s1:
-            plot_multi_box(hist, {"afs_gl_m": "AFS Unrealized G/L ($M)", "htm_gl_m": "HTM Unrealized G/L ($M)"}, "Unrealized AFS & HTM Securities Gain/Loss ($ Millions)", "Unrealized G/L ($M)", refs=[(0.0, "Zero Line", "dash", CHARCOAL)], note=CHART_NOTES["unrl_dollars"], show_notes=show_notes)
-        with s2:
-            plot_box(hist, "unrl_gl_cet1_pct", "Combined AFS + HTM Unrealized G/L (% of CET1 Capital)", "% of CET1 Capital", PASTEL_PRIMARY_PALETTE[4], [(UNRL_GL_CET1_WATCH, "-25% Watch", "dash", SLATE_BLUE), (UNRL_GL_CET1_SEVERE, "-50% Severe", "dot", CHARCOAL), (UNRL_GL_CET1_FULL_EROSION, "-100% Full", "dot", "#B91C1C")], note=CHART_NOTES["unrl_cet1"], show_notes=show_notes)
-        plot_multi_box(hist, {"res_1_4_pct": "1–4 Family Residential Mortgages (% Assets)", "rmbs_pct": "RMBS (% Assets)"}, "Long-Duration Residential Exposure (% of Total Assets)", "% of Assets", refs=[(RES_DURATION_WATCH, "25% Watch", "dash", CHARCOAL)], note=CHART_NOTES["res_duration"], show_notes=show_notes)
-
     with sub_mgmt:
-        st.markdown("#### Supervisory Profile & Formal Enforcement Actions (Consent Orders)")
+        st.markdown("#### Operational Discipline &amp; Management Execution Proxies")
+        mg1, mg2 = st.columns(2)
+        with mg1:
+            plot_box(hist, "efficiency_pct", "Efficiency Ratio (%)", "Efficiency (%)", PASTEL_PRIMARY_PALETTE[2], [(EFFICIENCY_STRONG, "65% Strong", "dash", SLATE_BLUE), (EFFICIENCY_WEAK, "80% Weak", "dot", "#B91C1C")], note=CHART_NOTES["efficiency"], show_notes=show_notes)
+        with mg2:
+            plot_box(hist, "op_lev_pct", "Operating Leverage YoY (%)", "Op. Leverage (%)", PASTEL_PRIMARY_PALETTE[0], [(0.0, "0% Positive", "dash", CHARCOAL)], note=CHART_NOTES["op_lev"], show_notes=show_notes)
+
+        st.divider()
+        st.markdown("#### Supervisory Profile &amp; Formal Enforcement Actions (Consent Orders)")
         m_c1, m_c2, m_c3, m_c4 = st.columns(4)
         m_c1.metric("Primary Federal Supervisor", fed_reg)
         m_c2.metric("Charter Classification", charter_desc)
@@ -1308,19 +1540,17 @@ with tab_bank:
         st.caption(
             f"Bank-charter formal enforcement actions (Consent Orders, Cease & Desist Orders, Written Agreements, "
             f"and PCA Directives) issued directly to **{bank_meta['bank_name']}** by {fed_reg}, FDIC, or State supervisors. "
-            f"Holding-company Federal Reserve actions are housed under Tab 1 (LFI Pillar 3: Governance & Controls)."
+            f"Holding-company Federal Reserve actions are housed under the Parent Holding Company tab (LFI Pillar 3)."
         )
 
         if open_parent_frb_cnt > 0:
             st.warning(
                 f"Parent Holding Company Notice: **{open_parent_frb_cnt} OPEN Federal Reserve (FRB) order(s)** "
-                f"are active on the parent BHC — see **Tab 1 → LFI Pillar 3 (Governance, Controls & FRB Enforcement)**."
+                f"are active on the parent BHC — see **Parent Holding Company → LFI Pillar 3 (Governance, Controls & FRB Enforcement)**."
             )
 
         if not has_enforcement:
-            st.info(
-                "No `enforcement_actions` table found yet in `public_monitor.db`."
-            )
+            st.info("No `enforcement_actions` table found yet in `public_monitor.db`.")
         elif bank_orders.empty:
             st.success(
                 f"No open or historical bank-level formal enforcement actions recorded for **{bank_meta['bank_name']}** "
@@ -1330,3 +1560,72 @@ with tab_bank:
             if open_orders_cnt > 0:
                 st.error(f"ACTIVE BANK ENFORCEMENT ALERT: {open_orders_cnt} OPEN bank-level order(s) on file.")
             render_enforcement_table(bank_orders, key_prefix=f"bank_ea_{active_rssd}")
+
+    with sub_e:
+        e1, e2 = st.columns(2)
+        with e1:
+            plot_multi_box(hist, {"ppnr_pct": "PPNR / Assets (%)", "roa_pct": "Annualized ROA (%)"}, "Core Earnings Waterfall: PPNR vs. ROA (% of Assets)", "% of Assets", refs=[(PPNR_STRONG, "1.5% PPNR", "dot", SLATE_BLUE), (ROA_STRONG, "1.0% ROA", "dash", CHARCOAL), (ROA_BREAKEVEN, "0%", "dot", "#B91C1C")], note=CHART_NOTES["ppnr_roa"], show_notes=show_notes)
+        with e2:
+            plot_multi_box(hist, {"nim_pct": "Annualized NIM (%)", "cod_pct": "Cost of Deposits (%)"}, "Spread vs. Funding Cost: NIM & Cost of Deposits (%)", "Rate (%)", note=CHART_NOTES["nim_cod"], show_notes=show_notes)
+        e3, e4 = st.columns(2)
+        with e3:
+            plot_box(hist, "rotce_pct", "Return on Tangible Common Equity — ROTCE (%)", "ROTCE (%)", PASTEL_PRIMARY_PALETTE[3], [(ROTCE_STRONG, "12% Strong", "dash", SLATE_BLUE), (ROTCE_HURDLE, "8% Hurdle", "dot", CHARCOAL)], note=CHART_NOTES["rotce"], show_notes=show_notes)
+        with e4:
+            plot_box(hist, "fee_inc_pct", "Fee Income Mix (%)", "Fee Income (%)", PASTEL_PRIMARY_PALETTE[4], note=CHART_NOTES["fee_inc"], show_notes=show_notes)
+
+    with sub_l:
+        l1, l2 = st.columns(2)
+        with l1:
+            plot_multi_box(hist, {"uninsured_pct": "Uninsured Deposits (%)", "nib_pct": "NIB Deposits (%)", "brokered_pct": "Brokered Deposits (%)"}, "Deposit Franchise & Stability (% of Total Deposits)", "% of Deposits", refs=[(UNINSURED_DEP_SEVERE, "50% Uninsured", "dash", "#B91C1C"), (NIB_CORE_BENCHMARK, "20% NIB Core", "dot", SLATE_BLUE)], note=CHART_NOTES["dep_franchise"], show_notes=show_notes)
+        with l2:
+            plot_multi_box(hist, {"liquid_ratio_pct": "Liquid Assets / Assets (%)", "fhlb_assets_pct": "FHLB Advances / Assets (%)"}, "Liquidity Cushion vs. FHLB Borrowing (% of Assets)", "% of Assets", refs=[(FHLB_ASSETS_WATCH, "15% FHLB", "dash", "#B91C1C"), (LIQUID_ASSETS_THIN, "12% Thin Liq", "dot", CHARCOAL)], note=CHART_NOTES["liq_fhlb"], show_notes=show_notes)
+        l3, l4 = st.columns(2)
+        with l3:
+            plot_multi_box(hist, {"uninsured_m": "Uninsured Deposits ($M)", "liquid_m": "Liquid Assets ($M)"}, "Uninsured Deposits vs. Liquid Assets ($ Millions)", "$ Millions", note=CHART_NOTES["unins_vs_liq"], show_notes=show_notes)
+        with l4:
+            plot_box(hist, "ltd_pct", "Loans-to-Deposits Ratio (%)", "Loans / Deposits (%)", PASTEL_PRIMARY_PALETTE[2], [(LTD_STRETCH, "90% Stretch", "dash", SLATE_BLUE), (LTD_LOANED_UP, "100% Loaned-Up", "dot", CHARCOAL)], note=CHART_NOTES["ltd"], show_notes=show_notes)
+        l5, l6 = st.columns(2)
+        with l5:
+            plot_multi_box(
+                hist,
+                {
+                    "liq_unins_pct": "Total Liquid Assets / Uninsured (%)",
+                    "unenc_liq_unins_pct": "Unencumbered Liq / Uninsured (%)",
+                },
+                "Run Coverage: Total vs. Unencumbered Liquidity / Uninsured (%)",
+                "Coverage (%)",
+                refs=[(100.0, "100% Full", "dash", SLATE_BLUE), (50.0, "50% Severe", "dot", "#B91C1C")],
+                note="Unencumbered scales total securities MV by (1 − Pledged Share) on a consistent carrying-value basis (RCFD/RCON0416). Note that pre-pledging to FHLB or the Discount Window increases instant emergency borrowing capacity.",
+                show_notes=show_notes,
+            )
+        with l6:
+            plot_multi_box(hist, {"repos_m": "Repos / Liabilities ($M)", "rev_repos_m": "Reverse Repos / Assets ($M)"}, "Repurchase & Reverse Repurchase Agreements ($ Millions)", "$ Millions", note=CHART_NOTES["repos"], show_notes=show_notes)
+        l7, l8 = st.columns(2)
+        with l7:
+            plot_box(
+                hist,
+                "pledged_sec_pct",
+                "Pledged Securities / Total Securities Carrying Value (%)",
+                "Pledged (%)",
+                PASTEL_PRIMARY_PALETTE[3],
+                [(50.0, "50% Pledged", "dash", SLATE_BLUE), (75.0, "75% Heavily Pledged", "dot", "#B91C1C")],
+                note="Schedule RC-B Memo Item 1 (0416) / (AFS FV + HTM Amortized Cost). High pledging reflects public deposits, repos, or proactive FHLB/Discount Window collateral positioning.",
+                show_notes=show_notes,
+            )
+        with l8:
+            plot_multi_box(
+                hist,
+                {"ndfi_m": "Funded NDFI Loans ($M)", "ndfi_unused_m": "Unused NDFI Commitments ($M)"},
+                "Contingent Draw Risk: NDFI Funded Loans vs. Unused Commitments ($ Millions)",
+                "$ Millions",
+                note=CHART_NOTES["ndfi_vol"],
+                show_notes=show_notes,
+            )
+
+    with sub_s:
+        s1, s2 = st.columns(2)
+        with s1:
+            plot_multi_box(hist, {"afs_gl_m": "AFS Unrealized G/L ($M)", "htm_gl_m": "HTM Unrealized G/L ($M)"}, "Unrealized AFS & HTM Securities Gain/Loss ($ Millions)", "Unrealized G/L ($M)", refs=[(0.0, "Zero Line", "dash", CHARCOAL)], note=CHART_NOTES["unrl_dollars"], show_notes=show_notes)
+        with s2:
+            plot_box(hist, "unrl_gl_cet1_pct", "Combined AFS + HTM Unrealized G/L (% of CET1 Capital)", "% of CET1 Capital", PASTEL_PRIMARY_PALETTE[4], [(UNRL_GL_CET1_WATCH, "-25% Watch", "dash", SLATE_BLUE), (UNRL_GL_CET1_SEVERE, "-50% Severe", "dot", CHARCOAL), (UNRL_GL_CET1_FULL_EROSION, "-100% Full", "dot", "#B91C1C")], note=CHART_NOTES["unrl_cet1"], show_notes=show_notes)
+        plot_multi_box(hist, {"res_1_4_pct": "1–4 Family Residential Mortgages (% Assets)", "rmbs_pct": "RMBS (% Assets)"}, "Long-Duration Residential Exposure (% of Total Assets)", "% of Assets", refs=[(RES_DURATION_WATCH, "25% Watch", "dash", CHARCOAL)], note=CHART_NOTES["res_duration"], show_notes=show_notes)

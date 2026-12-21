@@ -497,13 +497,20 @@ def render_header(logo_path: str | None, is_horizontal: bool = False) -> None:
 
 
 def render_footer() -> None:
-    """Render the branded Short Line Advisors page footer."""
+    """Render the branded Short Line Advisors, LLC footer with attorney-ready publisher notice."""
     st.markdown(
         """
-        <div class="sla-footer">
-            <span><strong>SHORT LINE ADVISORS</strong> &nbsp;|&nbsp; Bank Surveillance &amp; Modern Payment Rail Intelligence</span>
-            <span>Source: FFIEC Central Data Repository &amp; Public Regulatory Disclosures</span>
-        </div>
+<div class="sla-footer">
+  <div class="sla-footer-top">
+    <span><strong>SHORT LINE ADVISORS, LLC</strong> &nbsp;|&nbsp; Bank Surveillance &amp; Modern Payment Rail Intelligence</span>
+    <span>Sources: FFIEC CDR, FRB FR Y-9C/Y-9LP, FDIC BankFind &amp; Public Enforcement Registries</span>
+  </div>
+  <div class="sla-footer-legal">
+    Short Line Advisors, LLC is an independent financial data publisher—not a registered investment adviser, broker-dealer, credit rating agency, bank examiner, or CPA firm.
+    This platform reflects analytical screening of public regulatory filings, is not a GAAP audit or recommendation to purchase any security or deposit vehicle,
+    and is subject to reporting lags and non-public supervisory limitations. Client retains sole responsibility for all counterparty and treasury decisions.
+  </div>
+</div>
         """,
         unsafe_allow_html=True,
     )

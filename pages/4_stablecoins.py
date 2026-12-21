@@ -1,11 +1,13 @@
-"""Zone 1: Regulated USD Stablecoins & Bank-Issued Deposit Tokens."""
+"""Zone 1: Regulated USD Stablecoins & Bank-Issued Deposit Tokens (v2)."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from pathlib import Path
+
 from src.config.glossaries import STABLECOINS_DIRECTORY_MD
 from src.data.db import run_query
 from src.ui.charts import style_sla_chart
@@ -15,13 +17,12 @@ from src.ui.theme import (
     ICON_CHAIN,
     ICON_DOLLAR,
     MED_DARK_BLUE,
+    PASTEL_PRIMARY_PALETTE,
     SLATE_BLUE,
     STEEL_BLUE,
-    PASTEL_PRIMARY_PALETTE
 )
 
 DATA_DIR = Path("data")
-
 RESERVES_PATH = DATA_DIR / "stablecoin_reserves.csv"
 
 st.markdown(
@@ -98,6 +99,9 @@ else:
         disp.style.format(fmt, na_rep="—").map(_highlight_backing, subset=["Backing (%)"]),
         width="stretch",
         hide_index=True,
+        column_config={
+            "Token": st.column_config.TextColumn("Token", pinned=True),
+        },
     )
 
     # Stacked horizontal bar chart of reserve mix
@@ -140,29 +144,68 @@ if table_check.empty:
     st.stop()
 
 st_df = run_query("SELECT * FROM stablecoin_metrics ORDER BY report_date ASC")
-st_df["supply_billions"] = pd.to_numeric(st_df["circulating_balance"], errors="coerce") / 1e9
 
-is_deposit_token = st_df["charter_type"].str.contains(
+# Normalize report_date & numeric columns to prevent mixed float(NaN)/str TypeError on .max()
+if "report_date" in st_df.columns:
+    st_df["report_date"] = st_df["report_date"].astype("string").str.strip()
+    st_df = st_df[
+        st_df["report_date"].notna()
+        & (~st_df["report_date"].str.lower().isin(["", "nan", "none", "nat"]))
+    ].copy()
+    st_df["report_date"] = st_df["report_date"].astype(str)
+
+for num_col in (
+    "circulating_balance",
+    "gross_issuances_qoq",
+    "gross_redemptions_qoq",
+    "balance_growth_qoq",
+    "balance_growth_yoy",
+):
+    if num_col in st_df.columns:
+        st_df[num_col] = pd.to_numeric(st_df[num_col], errors="coerce")
+    else:
+        st_df[num_col] = float("nan")
+
+st_df["supply_billions"] = st_df["circulating_balance"] / 1e9
+
+charter_series = (
+    st_df["charter_type"].astype(str)
+    if "charter_type" in st_df.columns
+    else pd.Series("", index=st_df.index)
+)
+symbol_series = (
+    st_df["symbol"].astype(str)
+    if "symbol" in st_df.columns
+    else pd.Series("", index=st_df.index)
+)
+is_deposit_token = charter_series.str.contains(
     "Deposit Token", case=False, na=False
-) | st_df["symbol"].isin(["EREBOR", "ANCHORAGE", "CUSTODIA", "CUBI-CBIT", "JPMD", "CITI", "BNY"])
+) | symbol_series.isin(["EREBOR", "ANCHORAGE", "CUSTODIA", "CUBI-CBIT", "JPMD", "CITI", "BNY"])
 
 stablecoins_only = st_df[~is_deposit_token].copy()
 deposit_tokens_only = st_df[is_deposit_token].copy()
 
 bar_palette = [
-    SLATE_BLUE, STEEL_BLUE, CHARCOAL, MED_DARK_BLUE,
-    BLUE_GREY, "#5C85B5", "#37474F", "#607D8B",
+    SLATE_BLUE,
+    STEEL_BLUE,
+    CHARCOAL,
+    MED_DARK_BLUE,
+    BLUE_GREY,
+    "#5C85B5",
+    "#37474F",
+    "#607D8B",
 ]
 
 
 def _render_token_section(df: pd.DataFrame, heading_html: str, chart_title: str, legend_lbl: str) -> None:
     st.markdown(heading_html, unsafe_allow_html=True)
-    if df.empty:
+    valid_df = df.dropna(subset=["report_date"]).copy()
+    if valid_df.empty:
         st.info("No records loaded yet for this category.")
         return
 
-    latest_date = df["report_date"].max()
-    latest = df[df["report_date"] == latest_date].copy()
+    latest_date = valid_df["report_date"].astype(str).max()
+    latest = valid_df[valid_df["report_date"].astype(str) == latest_date].copy()
 
     c1, c2, c3 = st.columns(3)
     c1.metric(f"Circulating Supply ({latest_date})", f"${latest['circulating_balance'].sum() / 1e9:,.2f} B")
@@ -170,7 +213,7 @@ def _render_token_section(df: pd.DataFrame, heading_html: str, chart_title: str,
     c3.metric("Quarterly Gross Redemptions", f"-${latest['gross_redemptions_qoq'].sum() / 1e9:,.2f} B")
 
     fig = px.bar(
-        df,
+        valid_df,
         x="report_date",
         y="supply_billions",
         color="symbol",
@@ -178,13 +221,21 @@ def _render_token_section(df: pd.DataFrame, heading_html: str, chart_title: str,
         title=chart_title,
         labels={"supply_billions": "Circulating Supply ($B)", "report_date": "Quarter", "symbol": legend_lbl},
     )
-    st.plotly_chart(style_sla_chart(fig), use_container_width=True)
+    st.plotly_chart(style_sla_chart(fig), width="stretch")
 
-    disp = latest[[
-        "symbol", "issuer", "charter_type", "regulator",
-        "circulating_balance", "gross_issuances_qoq", "gross_redemptions_qoq",
-        "balance_growth_qoq", "balance_growth_yoy",
-    ]].copy()
+    disp = latest[
+        [
+            "symbol",
+            "issuer",
+            "charter_type",
+            "regulator",
+            "circulating_balance",
+            "gross_issuances_qoq",
+            "gross_redemptions_qoq",
+            "balance_growth_qoq",
+            "balance_growth_yoy",
+        ]
+    ].copy()
     disp["Circulating ($B)"] = (disp["circulating_balance"] / 1e9).round(2)
     disp["Issued QoQ ($B)"] = (disp["gross_issuances_qoq"] / 1e9).round(2)
     disp["Redeemed QoQ ($B)"] = (disp["gross_redemptions_qoq"] / 1e9).round(2)
@@ -192,13 +243,24 @@ def _render_token_section(df: pd.DataFrame, heading_html: str, chart_title: str,
     disp["YoY Growth (%)"] = (disp["balance_growth_yoy"] * 100).round(1)
 
     st.dataframe(
-        disp[[
-            "symbol", "issuer", "charter_type", "regulator",
-            "Circulating ($B)", "Issued QoQ ($B)", "Redeemed QoQ ($B)",
-            "QoQ Growth (%)", "YoY Growth (%)",
-        ]],
-        use_container_width=True,
+        disp[
+            [
+                "symbol",
+                "issuer",
+                "charter_type",
+                "regulator",
+                "Circulating ($B)",
+                "Issued QoQ ($B)",
+                "Redeemed QoQ ($B)",
+                "QoQ Growth (%)",
+                "YoY Growth (%)",
+            ]
+        ],
+        width="stretch",
         hide_index=True,
+        column_config={
+            "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+        },
     )
 
 

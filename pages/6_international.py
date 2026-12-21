@@ -1,4 +1,4 @@
-"""Zone 1: International Payments, Trade Finance & Correspondent Banking."""
+"""Zone 1: International Payments, Trade Finance & Correspondent Banking (v2)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ import streamlit as st
 from src.config.glossaries import INTERNATIONAL_GLOSSARY_MD
 from src.config.thresholds import (
     ASSET_TIER_LARGE_MIN_M,
-    ASSET_TIER_REGIONAL_MIN_M,
     ASSET_TIER_MID_COMMUNITY_MIN_M,
-    
+    ASSET_TIER_REGIONAL_MIN_M,
+    TIER_LARGE,
+    TIER_MID_COMMUNITY,
     TIER_ORDER,
+    TIER_REGIONAL,
+    TIER_SMALL_COMMUNITY,
 )
 from src.data.db import (
     get_available_quarters,
@@ -22,6 +25,7 @@ from src.data.db import (
 )
 from src.ui.charts import style_sla_chart
 from src.ui.theme import ICON_GLOBE, PASTEL_PRIMARY_PALETTE
+
 
 def scale_dollar_series(
     df: pd.DataFrame, cols: list[str]
@@ -36,6 +40,7 @@ def scale_dollar_series(
         return scaled, "$ Millions", "M", ",.1f"
     scaled[cols] = scaled[cols] * 1_000.0
     return scaled, "$ Thousands", "K", ",.0f"
+
 
 st.markdown(
     f'<div class="sla-section-title">{ICON_GLOBE}International Payments, Trade Finance &amp; Correspondent Banking</div>',
@@ -56,7 +61,9 @@ with t5_c1:
 with t5_c2:
     t5_tier = st.selectbox("Asset Tier", ["All Tiers"] + TIER_ORDER, index=0, key="t5_tier")
 with t5_c3:
-    t5_min_intl_m = st.number_input("Min Trade LC or Intl Exposure ($M)", min_value=0, value=10, step=10, key="t5_min")
+    t5_min_intl_m = st.number_input(
+        "Min Trade LC or Intl Exposure ($M)", min_value=0, value=10, step=10, key="t5_min"
+    )
 with t5_c4:
     t5_sort = st.selectbox(
         "Rank Banks By",
@@ -84,10 +91,19 @@ t5_sort_map = {
 }
 
 t5_tier_clause = ""
-t5_params: list[object] = [t5_q, t5_min_intl_m]
-if t5_tier != "All Tiers" and "asset_tier" in avail_cols:
-    t5_tier_clause = "AND m.asset_tier = ?"
-    t5_params.append(t5_tier)
+t5_params: list[object] = [t5_q, float(t5_min_intl_m) * 1000.0]
+_i_tier_bounds = {
+    TIER_LARGE: "m.total_assets >= 100000000.0",
+    TIER_REGIONAL: "(m.total_assets >= 10000000.0 AND m.total_assets < 100000000.0)",
+    TIER_MID_COMMUNITY: "(m.total_assets >= 1000000.0 AND m.total_assets < 10000000.0)",
+    TIER_SMALL_COMMUNITY: "m.total_assets < 1000000.0",
+}
+if t5_tier != "All Tiers":
+    if t5_tier in _i_tier_bounds:
+        t5_tier_clause = f"AND {_i_tier_bounds[t5_tier]}"
+    elif "asset_tier" in avail_cols:
+        t5_tier_clause = "AND m.asset_tier = ?"
+        t5_params.append(t5_tier)
 
 w_tot_lc = safe_col_sql(avail_cols, "total_trade_lc", "COALESCE(m.total_trade_lc, 0)", "0")
 w_intl_ln = safe_col_sql(avail_cols, "total_intl_loans", "COALESCE(m.total_intl_loans, 0)", "0")
@@ -116,7 +132,7 @@ t5_sql = f"""
     FROM quarterly_metrics m
     JOIN banks b ON m.rssd_id = b.rssd_id
     WHERE m.report_date = ?
-      AND ({w_tot_lc} + {w_intl_ln} + {w_fgn_dep} + {w_vostro} + {w_remit}) / 1000.0 >= ?
+      AND ({w_tot_lc} + {w_intl_ln} + {w_fgn_dep} + {w_vostro} + {w_remit}) >= ?
       {t5_tier_clause}
     ORDER BY {t5_sort_map[t5_sort]}
     LIMIT 200
@@ -129,7 +145,37 @@ if intl_df.empty:
         "Ensure `2_build_database.py` has been updated with the 4 international pillars and re-run."
     )
 else:
-    t5_disp = intl_df.drop(columns=["_rssd_id"]).copy()
+    t5_full = intl_df[[
+        "Bank Name", "FDIC Cert", "State", "Assets ($M)",
+        "Comm LCs ($M)", "Total Trade LCs ($M)", "Trade LC / Loans (%)", "Intl Loans ($M)",
+        "Fgn Office Dep ($M)", "Fgn Dep (%)", "Vostro Dep ($M)", "Vostro (%)",
+        "Nostro ($M)", "Remit Value ($M)", "Remit Count",
+    ]].copy()
+
+    intl_view_opts = [
+        "All Columns (Scroll →)",
+        "Trade Finance & Intl Loans",
+        "Correspondent & Remittances",
+    ]
+    t5_col_view = st.segmented_control(
+        "International Table Column Group",
+        options=intl_view_opts,
+        default=intl_view_opts[0],
+        key="t5_col_group_view",
+        label_visibility="collapsed",
+    )
+    if not t5_col_view:
+        t5_col_view = intl_view_opts[0]
+
+    t5_anchors = ["Bank Name", "FDIC Cert", "State", "Assets ($M)"]
+    if t5_col_view == "Trade Finance & Intl Loans":
+        t5_show_cols = t5_anchors + ["Comm LCs ($M)", "Total Trade LCs ($M)", "Trade LC / Loans (%)", "Intl Loans ($M)"]
+    elif t5_col_view == "Correspondent & Remittances":
+        t5_show_cols = t5_anchors + ["Fgn Office Dep ($M)", "Fgn Dep (%)", "Vostro Dep ($M)", "Vostro (%)", "Nostro ($M)", "Remit Value ($M)", "Remit Count"]
+    else:
+        t5_show_cols = list(t5_full.columns)
+
+    t5_disp = t5_full[t5_show_cols].copy()
     t5_fmt = {
         "FDIC Cert": "{:.0f}",
         "Assets ($M)": "{:,.1f}",
@@ -145,7 +191,28 @@ else:
         "Remit Value ($M)": "{:,.1f}",
         "Remit Count": "{:,.0f}",
     }
-    st.dataframe(t5_disp.style.format(t5_fmt, na_rep="—"), use_container_width=True, hide_index=True)
+    st.dataframe(
+        t5_disp.style.format({k: v for k, v in t5_fmt.items() if k in t5_disp.columns}, na_rep="—"),
+        width="stretch",
+        height=440,
+        hide_index=True,
+        column_config={
+            "Bank Name": st.column_config.TextColumn(
+                "Bank Name", pinned=True, width="medium",
+                help="Pinned on the left while scrolling horizontally across international pillars.",
+            ),
+        },
+    )
+    st.caption(
+        "Tip: `Bank Name` stays frozen on the left when scrolling horizontally (two-finger swipe, Shift + mouse wheel, "
+        "arrow keys, or click ⛶ top-right for fullscreen). Use the Column Group tabs above to inspect Trade vs. Correspondent columns."
+    )
+    st.download_button(
+        label="Download International & Trade Finance Screener (All Columns CSV)",
+        data=t5_full.to_csv(index=False).encode("utf-8"),
+        file_name=f"international_trade_screener_{t5_q}.csv",
+        mime="text/csv",
+    )
 
     sc_df = intl_df.copy()
     sc_df["Cross-Border Funding (%)"] = sc_df["Fgn Dep (%)"].fillna(0) + sc_df["Vostro (%)"].fillna(0)
@@ -159,7 +226,6 @@ else:
         ("Mid-Community Banks ($1B – $10B)", sc_df[(sc_df["Assets ($M)"] >= ASSET_TIER_MID_COMMUNITY_MIN_M) & (sc_df["Assets ($M)"] < ASSET_TIER_REGIONAL_MIN_M)].head(50), PASTEL_PRIMARY_PALETTE[2]),
         ("Small Community Banks (< $1B)", sc_df[sc_df["Assets ($M)"] < ASSET_TIER_MID_COMMUNITY_MIN_M].head(50), PASTEL_PRIMARY_PALETTE[1]),
     ]
-
 
     st.markdown("### Trade Finance Specialists vs. Cross-Border Clearing Hubs by Asset Tier")
     for tier_title, tier_df, tier_color in tier_buckets:
@@ -181,7 +247,7 @@ else:
                 color_discrete_sequence=[tier_color],
                 title=f"{tier_title} — Trade LC Intensity vs. Cross-Border Funding (%)",
             )
-            st.plotly_chart(style_sla_chart(fig_tier_sc), use_container_width=True)
+            st.plotly_chart(style_sla_chart(fig_tier_sc), width="stretch")
 
     st.markdown("---")
     intl_df["_label"] = (
@@ -221,7 +287,7 @@ else:
         for col in t5_hist.columns:
             if col != "report_date":
                 t5_hist[col] = pd.to_numeric(t5_hist[col], errors="coerce").astype("float64")
-         
+
         d1, d2 = st.columns(2)
         with d1:
             trade_cols = [

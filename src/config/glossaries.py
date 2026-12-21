@@ -1,12 +1,12 @@
 """Centralized Markdown glossaries and regulatory methodology references for all dashboard pages.
 
-Every derived metric is explicitly synchronized with `2_build_database.py` (v4) and documents:
+Every derived metric is explicitly synchronized with `2_build_database.py` (v5) and documents:
   1. Analytical use & supervisory signal
   2. Exact mathematical formula and active Federal Reserve MDRM codes (FFIEC 031 `RCFD*` /
      FFIEC 041 & 051 `RCON*` / Schedule RI `RIAD*` / FR Y-9C `BHCK*` / FR Y-9LP `BHCP*`)
   3. Authoritative regulatory source (FFIEC UBPR User's Guide, Federal Reserve BHCPR User's
      Guide, Federal Reserve MDRM Data Dictionary, Interagency CRE Guidance FIL-104-2006,
-     and the July 1, 2026 CBLR 8% Final Rule)
+     July 1, 2026 CBLR 8% Final Rule, ROAD to Housing Act Sec. 902 [91 FR 56022], Dec 4/10, 2026 FFIEC/FDIC CAMELS revisions, and Dec 10, 2026 Basel III Endgame Final Rule)
 """
 
 from __future__ import annotations
@@ -51,10 +51,12 @@ SCREENER_GROUP1_MD: str = """
 SCREENER_GROUP2_MD: str = """
 Public Call Report proxies developed for mark-to-market solvency, bank-run liquidity, and margin-compression stress testing:
 
-* **Adj. TCE (%) — *Mark-to-Market Tangible Solvency*:** `(Tangible Equity [3210 − 2143] + AFS & HTM Unrealized G/L) / (Total Assets 2170 − Intangible Assets 2143)`. Deducts goodwill, other intangibles (`2143`), and unrealized bond losses to test liquidation solvency. *Thresholds:* **< 7.0%** Watch; **< 5.0%** Severe; **≤ 0.0%** Critical. *(Note: Category I/II banks already include AFS AOCI in equity, making this conservative on AFS while capturing HTM.)*
+* **Adj. TCE (%) — *After-Tax HTM Mark-to-Market Solvency*:** `(Tangible Equity [3210 − 2143] + 0.79 × HTM Unrealized G/L [1771 − 1754]) / (Total Assets 2170 − Intangible Assets 2143)`. Because GAAP equity (`3210`) already reflects after-tax AFS AOCI (`B530`), v5 deducts **only after-tax HTM losses** (eliminating double-counting). *Caveat:* Deeply distressed banks carrying a DTA valuation allowance lose the 21% tax shield; inspect `adj_tce_pretax_ratio` for the worst-case bound. *Thresholds:* **< 7.0%** Watch; **< 5.0%** Severe; **≤ 0.0%** Critical.
+* **Adjusted CET1 (%) & AOCI Opt-Out (`P838` / `P844`):** Basel III banks only (`NaN` for CBLR banks; exact RWA `A223`). If `P838 = 1` (opted out), adds RC-R Item 9.a AFS adjustment (`P844`, fallback `B530`) plus `0.79 × HTM G/L` to CET1; if `P838 = 0`, adds only `0.79 × HTM G/L`. **Regulatory Update (Dec 10, 2026 Final Rule):** U.S. banking agencies finalized Basel III Endgame (effective **Jan 1, 2028**), ending the AOCI opt-out for Category III & IV banks (`≥ $100B`) with an optional **5-year phase-in (2028–2032)**.
 * **Liq / Unins (%) — *On-Balance-Sheet Run Coverage*:** `Liquid Assets / Uninsured Deposits`.
   * **Liquid Assets:** Cash & Due (`0081 + 0071`) + Fed Funds Sold & Reverse Repos (`B987 + B989`) + U.S. Treasuries (`0211 + 1287`) + U.S. Gov't Agency & GSE Obligations (`HT50 + HT53`, Schedule RC-B post-2018 codes).
   * **Uninsured Deposits:** Direct Schedule RC-O Memo 2 (`RCON5597`) for banks `≥ $1B`; official Schedule RC-O Memo 1 proxy (`max(0, RCONF051 − 250×RCONF052) + max(0, RCONF047 − 250×RCONF048)`) for banks `< $1B`.
+  * **Pledged Securities (`0416`) & Unencumbered Liq / Unins (Diagnostic):** Schedule RC-B Memo 1 (`RCFD0416`/`RCON0416`) reports pledged securities at carrying value (`AFS FV + HTM Amortized Cost`). v5 computes `pledged_share = clip(0416 / (AFS FV + HTM Cost), 0, 1)` and scales total securities MV by `(1 − pledged_share)` before adding cash & Fed funds/reverse repos. *Important:* Proactive pre-pledging to FHLB/Discount Window raises `0416` to *boost* emergency run liquidity, so `liq_to_uninsured` remains the primary `L` score input.
   * *Thresholds:* **< 100%** Watch; **< 50%** Severe (off-balance-sheet FHLB/Discount Window borrowing capacity is not disclosed in Call Reports).
 * **Loans / Dep (%) — *Funding Stretch*:** `Gross Loans & Leases (2122) / Total Deposits (2200)`. *(Note: FDIC's `LNLSDEPR` uses Net Loans minus ACL; gross loans typically run ~0.7–1.2 pp higher.)* *Thresholds:* **> 90%** Watch; **> 100%** Severe.
 * **Uninsured (%) — *Depositor Flight Risk*:** `Uninsured Deposits / Total Deposits (2200)`. *Thresholds:* **> 40%** Watch; **> 50%** High run risk.
@@ -62,9 +64,9 @@ Public Call Report proxies developed for mark-to-market solvency, bank-run liqui
 """
 
 SCREENER_GROUP3_MD: str = """
-* **SCOR Proxy (`0–100`):** Peer-tier calibrated supervisory downgrade-risk index inspired by the FDIC's Statistical CAMELS Off-Site Rating (SCOR) methodology. Applies unit-sum weights across winsorized peer-tier Z-scores (`0.20 Capital + 0.17 NPA + 0.20 Texas + 0.15 ROA + 0.16 Liquidity + 0.12 Uninsured`) via `100 / (1 + exp(-(-3.00 + 2.00 × weighted_z)))` so `0.0 SD ≈ 4.7`, `+1.5 SD = 50.0` (**Watch**), and `+2.0 SD ≈ 73.1` (**≥ 75.0 Severe**).
+* **SCOR Proxy (`0–100`):** Peer-tier calibrated supervisory downgrade-risk index inspired by the FDIC's Statistical CAMELS Off-Site Rating (SCOR) methodology. Applies unit-sum weights across winsorized peer-tier Z-scores (`0.20 Capital [After-Tax HTM Adj. TCE/TA] + 0.17 NPA + 0.20 Texas + 0.15 ROA + 0.16 Liquidity [Liq/Unins] + 0.12 Uninsured`) via `100 / (1 + exp(-(-3.00 + 2.00 × weighted_z)))` so `0.0 SD ≈ 4.7`, `+1.5 SD = 50.0` (**Watch**), and `+2.0 SD ≈ 73.1` (**≥ 75.0 Severe**).
 * **CAMELS Z & CAMELS N (`X/6`):** Equal-weighted peer-tier Z-score across Capital (-), NPA/Assets (+), Texas Ratio (+), ROA (-), Liq/Uninsured (-), and Uninsured Dep. (+). *Thresholds:* **> +1.50** Watch; **> +2.00** Severe. **`CAMELS N`** shows how many of the 6 components were populated.
-* **Management & Enforcement (`Open Orders`, `Order Agency`, `Order Themes`):** Live count of active, non-terminated institutional formal enforcement actions (Consent Orders, C&D Orders, Written Agreements, PCA Directives) matched from OCC EASearch, FDIC ED&O, FRB, and State registries—closing the qualitative **"M" (Management)** blind spot before financial ratios deteriorate.
+* **Management & Enforcement (`Open Orders`, `Order Agency`, `Order Themes`):** Live count of active, non-terminated institutional formal enforcement actions (Consent Orders, C&D Orders, Written Agreements, PCA Directives) matched from OCC EASearch, FDIC ED&O, FRB, and State registries—closing the qualitative **"M" (Management)** blind spot before financial ratios deteriorate. *(Note: On **Dec 4, 2026**, the FFIEC finalized revisions to the UFIRS/CAMELS rating system—adopted by the FDIC on **Dec 10, 2026** for exams starting **Feb 15, 2027**—anchoring ratings on material financial risks, removing reputation risk, and reducing standalone prominence of the Management component.)*
 """
 
 BHC_PULSE_GLOSSARY_MD: str = """
@@ -90,7 +92,7 @@ BHC_SCREENER_GROUP1_MD: str = """
 *Aligned to the **Federal Reserve BHCPR User's Guide** (FR Y-9C Consolidated Schedules HC, HC-C, HC-K, HC-N, HC-R, and HI).*
 
 * **CET1 (%) & Tier 1 Lev (%):** Consolidated Basel III Common Equity Tier 1 (`BHCAP793`) and Tier 1 Leverage (`BHCA7204`). *Thresholds:* CET1 **< 7.0%** Watch / **< 4.5%** Severe; Leverage **< 5.0%** Watch / **< 4.0%** Severe.
-* **Adj. TCE (%):** Consolidated `(Tangible Equity [BHCK3210 − BHCK2143] + AFS & HTM Unrealized G/L) / (BHCK2170 − BHCK2143)`. *Thresholds:* **< 7.0%** Watch; **< 5.0%** Severe; **≤ 0.0%** Critical.
+* **Adj. TCE (%):** Consolidated `(Tangible Equity [BHCK3210 − BHCK2143] + 0.79 × HTM Unrealized G/L) / (BHCK2170 − BHCK2143)` (no AFS double-count; `BHCK3210` already reflects after-tax AFS AOCI `BHCKB530`). *Thresholds:* **< 7.0%** Watch; **< 5.0%** Severe; **≤ 0.0%** Critical.
 * **Texas Ratio (%) & NPA / Assets (%):** Uses active FR Y-9C Schedule HC-N Item 10 (`BHCK1407` 90+ DPD + `BHCK1403` Nonaccrual) + OREO (`BHCK2150`), divided by `(Tangible Equity + ACL BHCK3123)` for Texas Ratio (**> 50%** Watch / **> 100%** Severe).
 * **Unrl G/L / CET1 (%):** `((BHCK1773 − BHCK1772) + (BHCK1771 − BHCK1754)) / BHCAP859` (**< -25%** Watch / **< -50%** Severe).
 * **ROA (%) & Efficiency Ratio (%):** `ROA = (BHCK4340 × AnnFactor) / YTD Avg Consolidated Assets (Schedule HC-K BHCK3368)` (**< 0.50%** Watch / **< 0.00%** Severe). `Efficiency = (BHCK4093 − BHCKC216 − BHCKC232) / (BHCK4074 + BHCK4079)`.
@@ -145,7 +147,8 @@ BROKERED_DEPOSITS_GLOSSARY_MD: str = """
 | **Brokered ($M) & Brokered / Dep (%)** | Total Brokered Deposits (`RCON2365`, Schedule RC-E Memo 1.b) and share of Total Deposits. | **1%–10%:** Proven brokered onboarding with headroom; **> 15%:** Heavy wholesale reliance. | **> $0 alongside low L/D:** Confirms active brokered/network rails. |
 | **Brok. Mat ≤1Y ($M)** | `RCONHK06 + RCONK220` (Schedule RC-E Memo 1.d.(1) ≤$250K + 1.d.(2) >$250K maturing ≤ 1 year). *Source: FFIEC UBPR Page 10.* | **High:** Near-term **rollover wall** requiring continuous refinancing or replacement. | *Secondary:* Tracks short-term sweep turnover. |
 | **Total Reciprocal ($M) & Reciprocal / Dep (%)** | Total Reciprocal Deposits (`RCONJH83`, Schedule RC-E Memo 1.g — IntraFi ICS/CDARS, etc.). | Defensive use to retain large uninsured balances when paired with high L/D. | **High alongside low L/D:** Strongest signal of an active reciprocal network placer. |
-| **Brokered Recip ($M)** | Reciprocal deposits exceeding statutory safe harbor (`RCONG803`, Schedule RC-O Item 9). *Note: Confidential for select filers starting Q3 2026.* | **> $0:** Breached reciprocal cap or lost Well-Capitalized / CAMELS 1–2 safe harbor. | **= $0:** Operating cleanly inside statutory safe-harbor limits. |
+| **Recip. Cap ($M) & Cap Used (%) — *ROAD Act Sec. 902*** | **21st Century ROAD to Housing Act Sec. 902** (Pub. L. 119-101, eff. **Jul 11, 2026**; FDIC IFR `91 FR 56022`, eff. **Sep 1, 2026**): **50%** of liabilities ≤ `$1B` + **40%** of `$1B–$10B` + **30%** above `$10B`, **capped at `$30B`** (reached at `$96.33B` liabilities; prior flat cap `min($5B, 20%)` applied for ≤ Q2 2026). | Shows remaining non-brokered reciprocal capacity for retaining uninsured customer deposits. | **≥ 80%–100%:** Approaching statutory ceiling; **< 50%:** Ample network headroom. |
+| **Brokered Recip ($M)** | Reciprocal deposits exceeding statutory safe harbor (`RCONG803`, Schedule RC-O Item 9). | **> $0:** Breached reciprocal cap or lost Well-Capitalized / **CAMELS 1–3** agent-institution safe harbor (expanded from CAMELS 1–2 under Sec. 902). | **= $0:** Operating cleanly inside statutory safe-harbor limits. |
 | **FHLB / Assets (%)** | Sum of Schedule RC-M Item 5.a FHLB Advances (`F055 + F056 + F057 + F058`, row-wise `RCFD`/`RCON`) / Total Assets (`2170`). | **High (≥ 10%–15%):** Relying on collateralized borrowing; candidate for brokered deposit diversification. | **Low (≤ 5%):** Organically deposit-funded. |
 | **Cost of Dep (%)** | `((RIAD4508 + RIAD0093 + RIADHK03 + RIADHK04 + RIAD4172) × AnnFactor) / YTD Avg Total Deposits`. *Source: FFIEC UBPR Page 2.* | **Elevated vs. peers:** Paying up defensively to retain funding. | **Low to moderate:** Sticky, low-cost core franchise. |
 | **Capital Framework, Tier 1 Lev (%) & Open Orders** | Schedule RC-R `7204` (`CBLR 8%` vs. `Basel III`) + live `enforcement_actions` count. | **FDIC Sec. 29 Gate:** Requires Well-Capitalized status (**Basel III ≥ 5.0%** or **CBLR > 8.0%** eff. Jul 1, 2026) and no capital-directive / formal order disqualifying Well-Capitalized status under `12 CFR § 324.403(b)(1)`. | **Well-Capitalized + 0 Open Orders:** Unobstructed network & reciprocal safe-harbor eligibility. |
