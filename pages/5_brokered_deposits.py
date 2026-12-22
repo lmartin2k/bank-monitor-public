@@ -1,4 +1,16 @@
-"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6.1 — Lens-Wired & Native 1.66+ Polish).
+"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6.2 — Segment Intelligence & Sizing Canvas).
+
+Enhancements in v6.2 (built non-destructively on v6.1):
+  - Eliminates State 1 right-pane redundancy (0 rows checked): replaces the duplicate Top-10/25
+    mini-table with a Segment Intelligence & Sizing Canvas tailored to each of the 4 markets:
+      1. Segment-specific interactive Plotly Frontier Scatter Chart across the matching universe.
+      2. Three actionable Cohort Bucket cards (bank counts & $B capacity across full universe).
+      3. Interactive Placement / Program Sizer with tailored Calling List / Slate CSV export.
+      4. Full-universe search-to-jump 12Q Dossier launcher.
+  - Preserves State 2 (Custom Execution Basket, 2+ rows checked), State 3 (Single-Bank Deep
+    Playbook, 1 row checked), Global Workspace Lens hooks, and 100% Public Zero-Leak parity.
+
+Prior v6.1 & v6 Foundation:
 
 Enhancements in v6.1 (built non-destructively on v6):
   - Global Workspace Lens hook (`src.config.lenses.resolve_lens` with safe public fallback):
@@ -35,6 +47,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 from src.config.glossaries import BROKERED_DEPOSITS_GLOSSARY_MD
@@ -194,6 +207,9 @@ def _compute_derived_workstation_fields(df: pd.DataFrame) -> pd.DataFrame:
     tot_recip_m = _num("Total Reciprocal ($M)").fillna(0.0).clip(lower=0.0)
     out["Untapped Sec. 902 ($M)"] = (recip_cap_m - tot_recip_m).clip(lower=0.0).round(1)
     out["Deposit Surplus ($M)"] = (dep_m - loans_m).clip(lower=0.0).round(1)
+    out["_unused902_to_unins_pct"] = (
+        (out["Untapped Sec. 902 ($M)"] / unins_m.replace(0, np.nan)) * 100.0
+    ).clip(0.0, 350.0).round(1)
 
     # 2. Section 901 Qualifying Custodial Est. Cap ($M): 20% of Liabilities for IDIs < $10B
     is_sec901 = assets_m < 10000.0
@@ -539,13 +555,7 @@ with sc4:
             placeholder="e.g. Western Alliance or 57512",
             key=f"bd_v6_search_{seg_key}",
         )
-        top_n_playbook = st.radio(
-            "Optimal Target List Depth",
-            [10, 25],
-            index=0,
-            horizontal=True,
-            key=f"bd_v6_topn_{seg_key}",
-        )
+
 
 # =============================================================================
 # SARGABLE SQLITE QUERY (RETURNS ALL MATCHING BANKS — NO 300-ROW TRUNCATION)
@@ -1074,6 +1084,202 @@ FMT_MAP = {
 
 
 # =============================================================================
+# SEGMENT-SPECIFIC FRONTIER SCATTER CHARTS (STATE 1 INTELLIGENCE CANVAS)
+# =============================================================================
+def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
+    """Builds a compact, high-signal Plotly scatter frontier tailored to the active market segment."""
+    if df.empty:
+        return None
+
+    # Cap plotted bubbles at top 300 by Target Score / Assets for crisp hover responsiveness
+    plot_df = df.sort_values(by=["Target Score", "Assets ($M)"], ascending=[False, False]).head(300).copy()
+    plot_df["_pass_lbl"] = np.where(plot_df["_guardrail_pass"], "Guardrail Clean", "Watch / Order")
+
+    common_layout = dict(
+        height=275,
+        margin=dict(l=8, r=8, t=34, b=8),
+        plot_bgcolor="#F8FAFC",
+        paper_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="Inter, sans-serif", size=11, color="#1D262F"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, title_text="", font=dict(size=10)),
+    )
+
+    if segment == SEG_DTC:
+        p = plot_df.dropna(subset=["NSFR Proxy (%) [Est]", "Cost of Dep (%)"]).copy()
+        if p.empty:
+            return None
+        p["_nsfr_plot"] = pd.to_numeric(p["NSFR Proxy (%) [Est]"], errors="coerce").clip(55.0, 155.0)
+        p["_cod_plot"] = pd.to_numeric(p["Cost of Dep (%)"], errors="coerce").clip(0.0, 6.0)
+        p["_sz"] = pd.to_numeric(p["Brok. Mat ≤1Y ($M)"], errors="coerce").fillna(0.0).clip(lower=0.0) + 12.0
+        p["_cohort"] = np.where(
+            (~p["_guardrail_pass"]),
+            "Watch / Order",
+            np.where(p["NSFR Proxy (%) [Est]"] < 100.0, "Clean · NSFR <100% (>1Y Need)", "Clean · NSFR >=100%"),
+        )
+        fig = px.scatter(
+            p,
+            x="_nsfr_plot",
+            y="_cod_plot",
+            size="_sz",
+            size_max=22,
+            color="_cohort",
+            color_discrete_map={
+                "Clean · NSFR <100% (>1Y Need)": "#1D4ED8",
+                "Clean · NSFR >=100%": "#2B3F54",
+                "Watch / Order": "#DC2626",
+            },
+            hover_name="Bank Name",
+            hover_data={
+                "State": True,
+                "Assets ($M)": ":,.1f",
+                "Brok. Mat ≤1Y ($M)": ":,.1f",
+                "Funding Gap ($M)": ":,.1f",
+                "Loans / Dep (%)": ":.1f",
+                "T1 Buffer (bps)": ":+.0f",
+                "_nsfr_plot": False,
+                "_cod_plot": False,
+                "_sz": False,
+                "_cohort": False,
+            },
+            labels={"_nsfr_plot": "NSFR Proxy (%) [Est]", "_cod_plot": "Cost of Dep (%)"},
+        )
+        fig.add_vline(x=100.0, line_dash="dash", line_color="#1D4ED8", line_width=1.2)
+        fig.add_annotation(x=99.0, y=p["_cod_plot"].max(), text="← >1Y CD Need", showarrow=False, xanchor="right", font=dict(size=9.5, color="#1D4ED8"))
+        fig.update_layout(title=dict(text="Funding Urgency vs. Cost (Size = <=1Y Wall)", font=dict(size=12)), **common_layout)
+        return fig
+
+    if segment == SEG_RECIP:
+        p = plot_df.dropna(subset=["_unused902_to_unins_pct", "Pledged Sec. (%)"]).copy()
+        if p.empty:
+            return None
+        p["_sz"] = pd.to_numeric(p["Untapped Sec. 902 ($M)"], errors="coerce").fillna(0.0).clip(lower=0.0) + 25.0
+        brecip = pd.to_numeric(p["Brokered Recip ($M)"], errors="coerce").fillna(0.0)
+        p["_cohort"] = np.where(
+            brecip > 0.0,
+            "RCONG803 Breach (>$0)",
+            np.where(p["_guardrail_pass"], "Clean Sec. 902 Target", "Watch / Order"),
+        )
+        fig = px.scatter(
+            p,
+            x="_unused902_to_unins_pct",
+            y="Pledged Sec. (%)",
+            size="_sz",
+            size_max=22,
+            color="_cohort",
+            color_discrete_map={
+                "Clean Sec. 902 Target": "#166534",
+                "RCONG803 Breach (>$0)": "#DC2626",
+                "Watch / Order": "#D97706",
+            },
+            hover_name="Bank Name",
+            hover_data={
+                "State": True,
+                "Untapped Sec. 902 ($M)": ":,.1f",
+                "Uninsured (%)": ":.1f",
+                "Pledged Sec. (%)": ":.1f",
+                "Recip. Cap Used (%)": ":.1f",
+                "Brokered Recip ($M)": ":,.1f",
+                "_sz": False,
+                "_cohort": False,
+            },
+            labels={"_unused902_to_unins_pct": "Unused Sec. 902 / Uninsured (%)"},
+        )
+        fig.add_vline(x=100.0, line_dash="dash", line_color="#166534", line_width=1.2)
+        fig.add_hline(y=40.0, line_dash="dot", line_color="#475569", line_width=1.0)
+        fig.add_annotation(x=102.0, y=min(98.0, float(p["Pledged Sec. (%)"].max())), text="100%+ Coverable & High Pledged ↗", showarrow=False, xanchor="left", font=dict(size=9.5, color="#166534"))
+        fig.update_layout(title=dict(text="Sec. 902 Coverage vs. Pledged Collateral (Size = Runway)", font=dict(size=12)), **common_layout)
+        return fig
+
+    if segment == SEG_SWEEP:
+        p = plot_df.dropna(subset=["Adj. TCE (%)", "T1 Buffer (bps)"]).copy()
+        if p.empty:
+            return None
+        p["_atce_plot"] = pd.to_numeric(p["Adj. TCE (%)"], errors="coerce").clip(0.0, 20.0)
+        p["_buf_plot"] = pd.to_numeric(p["T1 Buffer (bps)"], errors="coerce").clip(-100.0, 900.0)
+        p["_sz"] = pd.to_numeric(p["Sec. 901 Cap ($M)"], errors="coerce").fillna(
+            pd.to_numeric(p["Assets ($M)"], errors="coerce").fillna(100.0) * 0.15
+        ).clip(lower=10.0)
+        tx = pd.to_numeric(p["Texas Ratio (%)"], errors="coerce").fillna(0.0)
+        is901 = p["Sec. 901 Eligible"] == "Yes (<$10B)"
+        p["_cohort"] = np.where(
+            p["_guardrail_pass"] & is901 & (p["_atce_plot"] >= 9.0) & (tx <= 20.0),
+            "Fortress <$10B (Sec. 901)",
+            np.where(p["_guardrail_pass"] & is901, "Eligible <$10B (Sec. 901)", "Large (>=$10B) / Watch"),
+        )
+        fig = px.scatter(
+            p,
+            x="_atce_plot",
+            y="_buf_plot",
+            size="_sz",
+            size_max=22,
+            color="_cohort",
+            color_discrete_map={
+                "Fortress <$10B (Sec. 901)": "#166534",
+                "Eligible <$10B (Sec. 901)": "#1D4ED8",
+                "Large (>=$10B) / Watch": "#64748B",
+            },
+            hover_name="Bank Name",
+            hover_data={
+                "State": True,
+                "Assets ($M)": ":,.1f",
+                "Sec. 901 Cap ($M)": ":,.1f",
+                "Adj. TCE (%)": ":.2f",
+                "T1 Buffer (bps)": ":+.0f",
+                "Texas Ratio (%)": ":.1f",
+                "_atce_plot": False,
+                "_buf_plot": False,
+                "_sz": False,
+                "_cohort": False,
+            },
+            labels={"_atce_plot": "After-Tax Adj. TCE (%)", "_buf_plot": "Tier 1 Buffer (bps)"},
+        )
+        fig.add_vline(x=9.0, line_dash="dash", line_color="#166534", line_width=1.2)
+        fig.add_hline(y=200.0, line_dash="dot", line_color="#166534", line_width=1.0)
+        fig.add_annotation(x=9.2, y=float(p["_buf_plot"].max()), text="Fortress Zone ↗", showarrow=False, xanchor="left", font=dict(size=9.5, color="#166534"))
+        fig.update_layout(title=dict(text="Fortress Durability Frontier (Size = Sec. 901 Cap)", font=dict(size=12)), **common_layout)
+        return fig
+
+    # SEG_SURPLUS
+    p = plot_df.dropna(subset=["Loans / Dep (%)", "Liquid / Assets (%)"]).copy()
+    if p.empty:
+        return None
+    p["_sz"] = pd.to_numeric(p["Deposit Surplus ($M)"], errors="coerce").fillna(0.0).clip(lower=0.0) + 25.0
+    active_net = (
+        pd.to_numeric(p["Total Reciprocal ($M)"], errors="coerce").fillna(0.0) > 0.0
+    ) | (
+        pd.to_numeric(p["Brokered ($M)"], errors="coerce").fillna(0.0) > 0.0
+    )
+    p["_cohort"] = np.where(active_net, "Active Network Placer", "Greenfield Surplus ($0 Net)")
+    fig = px.scatter(
+        p,
+        x="Loans / Dep (%)",
+        y="Liquid / Assets (%)",
+        size="_sz",
+        size_max=22,
+        color="_cohort",
+        color_discrete_map={
+            "Active Network Placer": "#1D4ED8",
+            "Greenfield Surplus ($0 Net)": "#166534",
+        },
+        hover_name="Bank Name",
+        hover_data={
+            "State": True,
+            "Deposit Surplus ($M)": ":,.1f",
+            "Liquid / Assets (%)": ":.1f",
+            "Loans / Dep (%)": ":.1f",
+            "Total Reciprocal ($M)": ":,.1f",
+            "Cost of Dep (%)": ":.2f",
+            "_sz": False,
+            "_cohort": False,
+        },
+    )
+    fig.add_vline(x=65.0, line_dash="dot", line_color="#475569", line_width=1.0)
+    fig.add_hline(y=25.0, line_dash="dot", line_color="#166534", line_width=1.0)
+    fig.update_layout(title=dict(text="Surplus Cash vs. Network Adoption (Size = Surplus $M)", font=dict(size=12)), **common_layout)
+    return fig
+
+
+# =============================================================================
 # MASTER-DETAIL SPLIT-PANE: FULL UNIVERSE TABLE (LEFT) + 3-STATE PLAYBOOK (RIGHT)
 # =============================================================================
 def _jump_to_dossier(row: pd.Series) -> None:
@@ -1157,8 +1363,8 @@ else:
 
         st.caption(
             f"Showing **all {len(broker_df):,} matching banks** ({b_selected_q}). "
-            "Check **0 rows** for the auto-ranked Optimal Target List, **1 row** for a Single-Bank Deep Playbook, "
-            "or **2+ rows** to aggregate a Custom Execution Basket."
+            "With **0 rows** checked, use the Segment Intelligence & Sizing Canvas on the right; "
+            "check **1 row** for a Single-Bank Playbook or **2+ rows** for a Custom Execution Basket."
         )
 
         export_cols_avail = [c for c in EXPORT_COLS if c in broker_df.columns]
@@ -1177,28 +1383,22 @@ else:
         n_sel = len(selected_idx)
 
         # ---------------------------------------------------------------------
-        # STATE 1 (DEFAULT): AUTO-RANKED OPTIMAL TARGET LIST (TOP 10 / 25)
+        # STATE 1 (DEFAULT): SEGMENT INTELLIGENCE & SIZING CANVAS (0 ROWS CHECKED)
         # ---------------------------------------------------------------------
         if n_sel == 0:
             clean_pool = broker_df[broker_df["_guardrail_pass"]].sort_values(
                 by=["Target Score", "Assets ($M)"], ascending=[False, False]
             )
-            used_fallback = False
-            if clean_pool.empty:
-                clean_pool = broker_df.sort_values(by=["Target Score", "Assets ($M)"], ascending=[False, False])
-                used_fallback = True
-            opt_df = clean_pool.head(int(top_n_playbook)).copy()
-
             st.markdown(
                 f"""
                 <div style="background:#1D262F;color:#FFFFFF;padding:10px 13px;border-radius:6px;margin-bottom:8px;">
                     <div style="font-size:0.69rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
-                        OPTIMAL TARGET LIST (AUTO-RANKED TOP {len(opt_df)} OF {len(clean_pool):,}) &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
+                        SEGMENT INTELLIGENCE &amp; SIZING CANVAS &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
                     </div>
-                    <div style="font-size:1.05rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
+                    <div style="font-size:1.03rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
                         {active_segment}
                     </div>
-                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                    <div style="font-size:0.75rem;color:#DCE5EC;margin-top:2px;">
                         {seg_meta["maker_goal"] if is_maker else seg_meta["taker_goal"]}
                     </div>
                 </div>
@@ -1206,67 +1406,218 @@ else:
                 unsafe_allow_html=True,
             )
 
-            if used_fallback:
-                st.warning("No banks passed all strict safety guardrails under current filters; showing highest-scoring candidates.")
+            # 1. Interactive Segment Frontier Scatter Chart
+            frontier_fig = _build_segment_frontier_chart(broker_df, active_segment)
+            if frontier_fig is not None:
+                st.plotly_chart(
+                    frontier_fig,
+                    width="stretch",
+                    config={"displayModeBar": False},
+                    key=f"bd_v62_frontier_{seg_key}_{b_selected_q}",
+                )
 
-            # Optimal list aggregate KPIs
-            om1, om2, om3 = st.columns(3)
+            # 2. Three Actionable Cohort Buckets (Full Matching Universe — Zero Duplication)
+            b1, b2, b3 = st.columns(3)
+            exp_cols = [c for c in EXPORT_COLS if c in broker_df.columns]
+
             if active_segment == SEG_DTC:
-                om1.metric(f"Top {len(opt_df)} <=1Y Wall", f"${opt_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.0f}M", border=True)
-                om2.metric("Combined Gap", f"${opt_df['Funding Gap ($M)'].clip(lower=0).sum():,.0f}M", border=True)
-                om3.metric("Med. NSFR [Est]", f"{opt_df['NSFR Proxy (%) [Est]'].median():.0f}%", border=True)
-                mini_cols = ["Bank Name", "State", "Target Score", "Brok. Mat ≤1Y ($M)", "NSFR Proxy (%) [Est]", "T1 Buffer (bps)"]
+                c_refi = broker_df[pd.to_numeric(broker_df["Brok. Mat ≤1Y ($M)"], errors="coerce") >= 100.0]
+                c_nsfr = broker_df[pd.to_numeric(broker_df["NSFR Proxy (%) [Est]"], errors="coerce") < 100.0]
+                c_fhlb = broker_df[
+                    (pd.to_numeric(broker_df["FHLB / Assets (%)"], errors="coerce") >= 15.0)
+                    & (pd.to_numeric(broker_df["Brokered / Dep (%)"], errors="coerce") <= 10.0)
+                ]
+                b1.metric("Refi Wall >=$100M", f"{len(c_refi):,}", f"${c_refi['Brok. Mat ≤1Y ($M)'].sum()/1000.0:,.1f}B wall", delta_color="off", border=True)
+                b2.metric("NSFR <100% (>1Y)", f"{len(c_nsfr):,}", f"${c_nsfr['Funding Gap ($M)'].clip(lower=0).sum()/1000.0:,.1f}B gap", delta_color="off", border=True)
+                b3.metric("FHLB-Sub Targets", f"{len(c_fhlb):,}", "FHLB>=15% · Brok<=10%", delta_color="off", border=True)
+
+                # 3. Interactive CD Origination Sizer
+                with st.container(border=True):
+                    st.markdown("**CD Origination Pipeline Sizer**")
+                    sz1, sz2 = st.columns(2)
+                    target_pipe_m = sz1.number_input("Target Pipeline ($M)", min_value=10, value=250, step=50, key="bd_v62_dtc_pipe")
+                    min_wall_m = sz2.number_input("Min <=1Y Wall ($M)", min_value=0, value=25, step=10, key="bd_v62_dtc_wall")
+                    sized_df = clean_pool[pd.to_numeric(clean_pool["Brok. Mat ≤1Y ($M)"], errors="coerce").fillna(0.0) >= float(min_wall_m)].copy()
+                    if not sized_df.empty:
+                        cum_wall = pd.to_numeric(sized_df["Brok. Mat ≤1Y ($M)"], errors="coerce").fillna(0.0).cumsum()
+                        hit_pos = int((cum_wall < float(target_pipe_m)).sum()) + 1
+                        slate_df = sized_df.head(min(hit_pos, len(sized_df)))
+                        slate_wall = pd.to_numeric(slate_df["Brok. Mat ≤1Y ($M)"], errors="coerce").sum()
+                        st.caption(
+                            f"**{len(slate_df):,} clean issuers** cover **${slate_wall:,.0f}M** of <=1Y rollovers "
+                            f"(out of **{len(sized_df):,}** qualified banks with >=${min_wall_m:,}M walls)."
+                        )
+                        st.download_button(
+                            f"Export Sized Calling List ({len(slate_df):,} Banks CSV)",
+                            data=slate_df[exp_cols].to_csv(index=False).encode("utf-8"),
+                            file_name=f"short_line_dtc_sized_{len(slate_df)}banks_{b_selected_q}.csv",
+                            mime="text/csv",
+                            width="stretch",
+                            key="bd_v62_dl_dtc_sized",
+                        )
+                    else:
+                        st.caption("No guardrail-clean banks meet this minimum <=1Y rollover wall.")
+
             elif active_segment == SEG_RECIP:
-                om1.metric(f"Top {len(opt_df)} Untapped 902", f"${opt_df['Untapped Sec. 902 ($M)'].dropna().sum() / 1000.0:,.1f}B", border=True)
-                om2.metric("Med. Uninsured", f"{opt_df['Uninsured (%)'].median():.1f}%", border=True)
-                om3.metric("Med. Pledged", f"{opt_df['Pledged Sec. (%)'].median():.1f}%", border=True)
-                mini_cols = ["Bank Name", "State", "Target Score", "Untapped Sec. 902 ($M)", "Uninsured (%)", "Pledged Sec. (%)"]
+                c_cov = broker_df[pd.to_numeric(broker_df["_unused902_to_unins_pct"], errors="coerce") >= 100.0]
+                c_plg = broker_df[
+                    (pd.to_numeric(broker_df["Pledged Sec. (%)"], errors="coerce") >= 40.0)
+                    & (pd.to_numeric(broker_df["Untapped Sec. 902 ($M)"], errors="coerce") >= 50.0)
+                ]
+                c_brk = broker_df[pd.to_numeric(broker_df["Brokered Recip ($M)"], errors="coerce") > 0.0]
+                b1.metric("100% Coverable", f"{len(c_cov):,}", f"${c_cov['Untapped Sec. 902 ($M)'].sum()/1000.0:,.1f}B runway", delta_color="off", border=True)
+                b2.metric("Collateral-Freeing", f"{len(c_plg):,}", "Pledged>=40% + Runway", delta_color="off", border=True)
+                b3.metric("RCONG803 Watch", f"{len(c_brk):,}", f"${c_brk['Brokered Recip ($M)'].sum():,.0f}M breach", delta_color="inverse" if len(c_brk) else "normal", border=True)
+
+                # 3. Interactive Reciprocal Opportunity Sizer
+                with st.container(border=True):
+                    st.markdown("**Sec. 902 Uninsured Conversion Sizer**")
+                    sz1, sz2 = st.columns(2)
+                    conv_pct = sz1.slider("Target Uninsured Conv. (%)", 10, 100, 35, 5, key="bd_v62_rec_conv")
+                    min_runway_m = sz2.number_input("Min Untapped 902 ($M)", min_value=0, value=100, step=50, key="bd_v62_rec_run")
+                    sized_df = clean_pool[pd.to_numeric(clean_pool["Untapped Sec. 902 ($M)"], errors="coerce").fillna(0.0) >= float(min_runway_m)].copy()
+                    if not sized_df.empty:
+                        est_conv_m = np.minimum(
+                            pd.to_numeric(sized_df["_uninsured_m"], errors="coerce").fillna(0.0) * (conv_pct / 100.0),
+                            pd.to_numeric(sized_df["Untapped Sec. 902 ($M)"], errors="coerce").fillna(0.0),
+                        )
+                        sized_df["Est. Convertible ($M)"] = est_conv_m.round(1)
+                        st.caption(
+                            f"**{len(sized_df):,} clean banks** unlock **${est_conv_m.sum()/1000.0:,.1f}B** in non-brokered "
+                            f"Sec. 902 capacity at {conv_pct}% uninsured conversion (median pledged: {sized_df['Pledged Sec. (%)'].median():.0f}%)."
+                        )
+                        dl_cols = [c for c in ["Bank Name", "FDIC Cert", "State", "Est. Convertible ($M)"] + exp_cols if c in sized_df.columns]
+                        dl_cols = list(dict.fromkeys(dl_cols))
+                        st.download_button(
+                            f"Export Sec. 902 Pitch Slate ({len(sized_df):,} Banks CSV)",
+                            data=sized_df[dl_cols].to_csv(index=False).encode("utf-8"),
+                            file_name=f"short_line_sec902_slate_{len(sized_df)}banks_{b_selected_q}.csv",
+                            mime="text/csv",
+                            width="stretch",
+                            key="bd_v62_dl_rec_sized",
+                        )
+                    else:
+                        st.caption("No clean banks meet this minimum untapped Sec. 902 runway.")
+
             elif active_segment == SEG_SWEEP:
-                om1.metric(f"Top {len(opt_df)} Sec.901 Cap", f"${opt_df['Sec. 901 Cap ($M)'].dropna().sum():,.0f}M", border=True)
-                om2.metric("Med. Adj. TCE", f"{opt_df['Adj. TCE (%)'].median():.2f}%", border=True)
-                om3.metric("Med. T1 Buffer", f"+{opt_df['T1 Buffer (bps)'].median():.0f}bp", border=True)
-                mini_cols = ["Bank Name", "State", "Target Score", "Adj. TCE (%)", "T1 Buffer (bps)", "Sec. 901 Cap ($M)"]
-            else:
-                om1.metric(f"Top {len(opt_df)} Surplus", f"${opt_df['Deposit Surplus ($M)'].dropna().sum() / 1000.0:,.1f}B", border=True)
-                om2.metric("Med. Liq/Assets", f"{opt_df['Liquid / Assets (%)'].median():.1f}%", border=True)
-                om3.metric("Med. L/D", f"{opt_df['Loans / Dep (%)'].median():.1f}%", border=True)
-                mini_cols = ["Bank Name", "State", "Target Score", "Deposit Surplus ($M)", "Liquid / Assets (%)", "Total Reciprocal ($M)"]
+                is901_all = broker_df["Sec. 901 Eligible"] == "Yes (<$10B)"
+                c_fort = broker_df[
+                    broker_df["_guardrail_pass"]
+                    & is901_all
+                    & (pd.to_numeric(broker_df["Adj. TCE (%)"], errors="coerce") >= 9.0)
+                    & (pd.to_numeric(broker_df["Texas Ratio (%)"], errors="coerce") <= 20.0)
+                ]
+                c_std = broker_df[broker_df["_guardrail_pass"] & is901_all]
+                c_lrg = broker_df[~is901_all]
+                b1.metric("Fortress <$10B", f"{len(c_fort):,}", f"${c_fort['Sec. 901 Cap ($M)'].sum()/1000.0:,.1f}B cap", delta_color="off", border=True)
+                b2.metric("All Clean <$10B", f"{len(c_std):,}", "Sec. 901 20% Liab.", delta_color="off", border=True)
+                b3.metric("Large (>=$10B)", f"{len(c_lrg):,}", "PPE-dependent", delta_color="off", border=True)
 
-            mini_cols = [c for c in mini_cols if c in opt_df.columns]
-            mini_fmt = {k: v for k, v in FMT_MAP.items() if k in mini_cols}
-            mini_fmt_clean = {k: v for k, v in mini_fmt.items() if k != "Target Score"}
-            st.dataframe(
-                opt_df[mini_cols].style.format(mini_fmt_clean, na_rep="—"),
-                width="stretch",
-                height=315,
-                hide_index=True,
-                key=f"bd_v6_opt_tbl_{seg_key}_{top_n_playbook}",
-                column_config={
-                    "Target Score": st.column_config.ProgressColumn(
-                        "Score", min_value=0.0, max_value=100.0, format="%.1f"
-                    ),
-                },
-            )
+                # 3. Interactive Sweep Program Capacity Builder
+                with st.container(border=True):
+                    st.markdown("**Sweep / Custodial Program Capacity Builder**")
+                    sz1, sz2 = st.columns(2)
+                    prog_m = sz1.number_input("Program Size ($M)", min_value=25, value=500, step=50, key="bd_v62_swp_prog")
+                    max_liab_pct = sz2.slider("Max % of Bank Liab.", 2, 20, 10, 1, key="bd_v62_swp_pct", help="Statutory Sec. 901 cap is 20% of liabilities for <$10B IDIs.")
+                    sized_df = clean_pool[clean_pool["Sec. 901 Eligible"] == "Yes (<$10B)"].copy() if only_sec901_lt10b else clean_pool.copy()
+                    if not sized_df.empty:
+                        per_bank_m = pd.to_numeric(sized_df["_liabilities_m"], errors="coerce").fillna(0.0) * (max_liab_pct / 100.0)
+                        sized_df["Program Ticket Cap ($M)"] = per_bank_m.round(1)
+                        cum_cap = per_bank_m.cumsum()
+                        n_need = int((cum_cap < float(prog_m)).sum()) + 1
+                        slate_df = sized_df.head(min(n_need, len(sized_df)))
+                        tot_cov = slate_df["Program Ticket Cap ($M)"].sum()
+                        st.caption(
+                            f"Minimum **{len(slate_df):,} top-ranked clean banks** absorb **${tot_cov:,.0f}M** "
+                            f"at a {max_liab_pct}% internal liability limit (of {len(sized_df):,} eligible banks)."
+                        )
+                        dl_cols = list(dict.fromkeys([c for c in ["Bank Name", "FDIC Cert", "State", "Program Ticket Cap ($M)"] + exp_cols if c in slate_df.columns]))
+                        st.download_button(
+                            f"Export Diversified Slate ({len(slate_df):,} Banks CSV)",
+                            data=slate_df[dl_cols].to_csv(index=False).encode("utf-8"),
+                            file_name=f"short_line_sweep_slate_{len(slate_df)}banks_{b_selected_q}.csv",
+                            mime="text/csv",
+                            width="stretch",
+                            key="bd_v62_dl_swp_sized",
+                        )
+                    else:
+                        st.caption("No guardrail-clean banks match current sweep durability filters.")
 
-            opt_export_cols = [c for c in EXPORT_COLS if c in opt_df.columns]
-            st.download_button(
-                label=f"Export Optimal Top-{len(opt_df)} Calling List (CSV)",
-                data=opt_df[opt_export_cols].to_csv(index=False).encode("utf-8"),
-                file_name=f"short_line_{seg_key}_optimal_top{len(opt_df)}_{b_selected_q}.csv",
-                mime="text/csv",
-                width="stretch",
-                key=f"bd_v6_dl_opt_{seg_key}",
-            )
+            else:  # SEG_SURPLUS
+                act_mask = (
+                    pd.to_numeric(broker_df["Total Reciprocal ($M)"], errors="coerce").fillna(0.0) > 0.0
+                ) | (
+                    pd.to_numeric(broker_df["Brokered ($M)"], errors="coerce").fillna(0.0) > 0.0
+                )
+                c_act = broker_df[act_mask]
+                c_grn = broker_df[
+                    (~act_mask)
+                    & (pd.to_numeric(broker_df["Loans / Dep (%)"], errors="coerce") <= 65.0)
+                    & (pd.to_numeric(broker_df["Liquid / Assets (%)"], errors="coerce") >= 25.0)
+                ]
+                c_deep = broker_df[pd.to_numeric(broker_df["Deposit Surplus ($M)"], errors="coerce") >= 500.0]
+                b1.metric("Active Placers", f"{len(c_act):,}", f"${c_act['Deposit Surplus ($M)'].sum()/1000.0:,.1f}B surplus", delta_color="off", border=True)
+                b2.metric("Greenfield Cash", f"{len(c_grn):,}", "L/D<=65% · $0 Net", delta_color="off", border=True)
+                b3.metric("Deepest >=$500M", f"{len(c_deep):,}", f"${c_deep['Deposit Surplus ($M)'].sum()/1000.0:,.1f}B pool", delta_color="off", border=True)
 
-            # Quick-jump picker for any bank in the Optimal Target List
-            top_names = opt_df["Bank Name"].tolist()
-            pick_opt = st.selectbox(
-                "Inspect an Optimal Target in Full 12Q Dossier",
-                options=top_names,
-                key=f"bd_v6_opt_jump_pick_{seg_key}",
+                # 3. Interactive Liquidity Partner Sizer
+                with st.container(border=True):
+                    st.markdown("**Surplus Liquidity Partner Sizer**")
+                    sz1, sz2 = st.columns(2)
+                    partner_focus = sz1.selectbox(
+                        "Cohort Focus",
+                        ["All Clean Surplus", "Active Network Placers", "Greenfield Prospects ($0 Net)"],
+                        index=0,
+                        key="bd_v62_sur_focus",
+                    )
+                    min_surp_m = sz2.number_input("Min Surplus ($M)", min_value=0, value=100, step=50, key="bd_v62_sur_min")
+                    sized_df = clean_pool[pd.to_numeric(clean_pool["Deposit Surplus ($M)"], errors="coerce").fillna(0.0) >= float(min_surp_m)].copy()
+                    cp_act = (
+                        pd.to_numeric(sized_df["Total Reciprocal ($M)"], errors="coerce").fillna(0.0) > 0.0
+                    ) | (
+                        pd.to_numeric(sized_df["Brokered ($M)"], errors="coerce").fillna(0.0) > 0.0
+                    )
+                    if partner_focus == "Active Network Placers":
+                        sized_df = sized_df[cp_act]
+                    elif partner_focus.startswith("Greenfield"):
+                        sized_df = sized_df[~cp_act]
+
+                    if not sized_df.empty:
+                        st.caption(
+                            f"**{len(sized_df):,} clean surplus banks** hold **${sized_df['Deposit Surplus ($M)'].sum()/1000.0:,.1f}B** "
+                            f"in combined deposit surplus (median L/D: {sized_df['Loans / Dep (%)'].median():.1f}%)."
+                        )
+                        st.download_button(
+                            f"Export Partner List ({len(sized_df):,} Banks CSV)",
+                            data=sized_df[exp_cols].to_csv(index=False).encode("utf-8"),
+                            file_name=f"short_line_surplus_partners_{len(sized_df)}banks_{b_selected_q}.csv",
+                            mime="text/csv",
+                            width="stretch",
+                            key="bd_v62_dl_sur_sized",
+                        )
+                    else:
+                        st.caption("No clean surplus banks match this cohort and minimum surplus.")
+
+            # 4. Full-Universe Quick Search-to-Jump Dossier Launcher
+            jump_options = (
+                broker_df["Bank Name"].astype(str)
+                + " ("
+                + broker_df["State"].fillna("").astype(str)
+                + " · #"
+                + broker_df["FDIC Cert"].fillna(0).astype(int).astype(str)
+                + ")"
+            ).tolist()
+            pick_jump = st.selectbox(
+                "Quick-Jump Any Filtered Bank to 12Q Dossier",
+                options=jump_options,
+                index=None,
+                placeholder="Type bank name or Cert # to open 12Q Dossier...",
+                key=f"bd_v62_jump_any_{seg_key}",
             )
-            if st.button("Open Selected Target in 12Q Dossier ↗", width="stretch", key=f"bd_v6_opt_jump_btn_{seg_key}"):
-                _jump_to_dossier(opt_df[opt_df["Bank Name"] == pick_opt].iloc[0])
+            if pick_jump is not None:
+                if st.button("Open Selected Bank in Full 12Q Dossier ↗", width="stretch", key=f"bd_v62_jump_btn_{seg_key}"):
+                    j_idx = jump_options.index(pick_jump)
+                    _jump_to_dossier(broker_df.iloc[j_idx])
 
         # ---------------------------------------------------------------------
         # STATE 2: CUSTOM EXECUTION BASKET (2+ ROWS CHECKED)
