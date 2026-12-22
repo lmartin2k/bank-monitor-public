@@ -1,4 +1,12 @@
-"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6 — Dual-Repo Public-Safe).
+"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6.1 — Lens-Wired & Native 1.66+ Polish).
+
+Enhancements in v6.1 (built non-destructively on v6):
+  - Global Workspace Lens hook (`src.config.lenses.resolve_lens` with safe public fallback):
+    switching personas in Private auto-selects matching segment, Maker/Taker perspective, and
+    column group while preserving 100% free 1-click local overrides.
+  - Native Streamlit 1.66+ polish: `required=True` segmented controls (version-safe wrapper),
+    `border=True` KPI cards, `divider=True` Master-Detail split-pane, native Markdown badges,
+    and `ProgressColumn` visual bars on `Target Score` and `Recip. Cap Used (%)`.
 
 Upgrades in v6 (Dec 2026):
   1. 4 Core Market Segment Presets (`st.segmented_control`):
@@ -64,6 +72,30 @@ from src.data.db import (
     safe_col_sql,
 )
 from src.ui.theme import ICON_TARGET
+
+try:
+    from src.config.lenses import resolve_lens as _resolve_lens
+except ImportError:
+    _resolve_lens = None
+
+
+def _segmented_required(label: str, options: list[str], default: str, key: str, **kwargs) -> str:
+    """Version-safe `st.segmented_control` enforcing `required=True` on Streamlit 1.56+."""
+    try:
+        val = st.segmented_control(
+            label, options=options, default=default, key=key, required=True, **kwargs
+        )
+    except TypeError:
+        val = st.segmented_control(label, options=options, default=default, key=key, **kwargs)
+    return val if val else default
+
+
+def _columns_divided(spec, **kwargs):
+    """Version-safe `st.columns(..., divider=True)` for Streamlit 1.66+."""
+    try:
+        return st.columns(spec, divider=True, **kwargs)
+    except TypeError:
+        return st.columns(spec, **kwargs)
 
 # =============================================================================
 # SEGMENT DEFINITIONS & STATUTORY CONSTANTS
@@ -314,26 +346,58 @@ ea_cols = (
     else set()
 )
 
+# Tier-1 Global Workspace Lens Hook (Private) with zero-dependency Public fallback
+_raw_lens = st.session_state.get("sla_workspace_lens")
+_lens_profile = _resolve_lens(_raw_lens) if (_resolve_lens is not None and _raw_lens) else None
+_active_lens_key = _lens_profile.key if _lens_profile is not None else "__PUBLIC__"
+
+_lens_seg_default = (
+    _lens_profile.page5_default_segment
+    if (_lens_profile is not None and _lens_profile.page5_default_segment in SEGMENT_OPTIONS)
+    else SEG_DTC
+)
+_lens_persp_default = (
+    _lens_profile.page5_default_perspective
+    if (_lens_profile is not None and _lens_profile.page5_default_perspective in ("Deposit Maker (Placer)", "Deposit Taker (Issuer)"))
+    else "Deposit Maker (Placer)"
+)
+_lens_col_default = (
+    _lens_profile.page5_default_col_group
+    if _lens_profile is not None
+    else SEGMENT_META[_lens_seg_default]["default_col_group"]
+)
+
+# Snap local Page 5 defaults ONLY when the global Workspace Lens changes (preserves local overrides!)
+if st.session_state.get("_bd_v6_applied_lens") != _active_lens_key:
+    st.session_state["_bd_v6_applied_lens"] = _active_lens_key
+    st.session_state["bd_v6_segment"] = _lens_seg_default
+    st.session_state["bd_v6_perspective"] = _lens_persp_default
+    _def_short = SEGMENT_META[_lens_seg_default]["short"]
+    st.session_state[f"bd_v6_colgroup_{_def_short}"] = _lens_col_default
+
+if _lens_profile is not None and _lens_profile.key != "Full Platform":
+    st.markdown(
+        f":blue-badge[{_lens_profile.short_label} Lens] &nbsp; "
+        f"<span style='font-size:0.80rem;color:#475569;'>{_lens_profile.liquidity_lead_note}</span>",
+        unsafe_allow_html=True,
+    )
+
 top_seg_col, top_persp_col = st.columns([2.6, 1.15], vertical_alignment="bottom")
 with top_seg_col:
-    active_segment = st.segmented_control(
+    active_segment = _segmented_required(
         "Core Wholesale Deposit Market Segment",
         options=SEGMENT_OPTIONS,
-        default=SEG_DTC,
+        default=_lens_seg_default,
         key="bd_v6_segment",
     )
-    if not active_segment:
-        active_segment = SEG_DTC
 
 with top_persp_col:
-    playbook_perspective = st.segmented_control(
+    playbook_perspective = _segmented_required(
         "Playbook Perspective",
         options=["Deposit Maker (Placer)", "Deposit Taker (Issuer)"],
-        default="Deposit Maker (Placer)",
+        default=_lens_persp_default,
         key="bd_v6_perspective",
     )
-    if not playbook_perspective:
-        playbook_perspective = "Deposit Maker (Placer)"
 
 seg_meta = SEGMENT_META[active_segment]
 seg_key = seg_meta["short"]
@@ -740,6 +804,7 @@ k1.metric(
     f"{n_total:,} Banks",
     f"{n_optimal_pass:,} pass all safety guardrails" if n_total else None,
     delta_color="off",
+    border=True,
 )
 
 if not broker_df.empty:
@@ -747,30 +812,30 @@ if not broker_df.empty:
         pos_gap_b = broker_df["Funding Gap ($M)"].clip(lower=0).sum() / 1000.0
         mat_1y_b = broker_df["Brok. Mat ≤1Y ($M)"].dropna().sum() / 1000.0
         nsfr_lt100_n = int((pd.to_numeric(broker_df["NSFR Proxy (%) [Est]"], errors="coerce") < 100.0).sum())
-        k2.metric("Combined Positive Funding Gap", f"${pos_gap_b:,.2f} B")
-        k3.metric("Brokered Maturing <=1Y Wall", f"${mat_1y_b:,.2f} B")
-        k4.metric("Banks w/ NSFR Proxy < 100%", f"{nsfr_lt100_n:,}", "Prime >1Y term CD issuers", delta_color="off")
+        k2.metric("Combined Positive Funding Gap", f"${pos_gap_b:,.2f} B", border=True)
+        k3.metric("Brokered Maturing <=1Y Wall", f"${mat_1y_b:,.2f} B", border=True)
+        k4.metric("Banks w/ NSFR Proxy < 100%", f"{nsfr_lt100_n:,}", "Prime >1Y term CD issuers", delta_color="off", border=True)
     elif active_segment == SEG_RECIP:
         untapped_b = broker_df["Untapped Sec. 902 ($M)"].dropna().sum() / 1000.0
         tot_rec_b = broker_df["Total Reciprocal ($M)"].dropna().sum() / 1000.0
         breach_n = int((pd.to_numeric(broker_df["Brokered Recip ($M)"], errors="coerce") > 0).sum())
-        k2.metric("Untapped Sec. 902 Runway", f"${untapped_b:,.1f} B")
-        k3.metric("Active Reciprocal Balances", f"${tot_rec_b:,.2f} B")
-        k4.metric("RCONG803 Safe-Harbor Breaches", f"{breach_n:,}", "Recip. classified as brokered" if breach_n else "0 Breaches", delta_color="inverse" if breach_n else "normal")
+        k2.metric("Untapped Sec. 902 Runway", f"${untapped_b:,.1f} B", border=True)
+        k3.metric("Active Reciprocal Balances", f"${tot_rec_b:,.2f} B", border=True)
+        k4.metric("RCONG803 Safe-Harbor Breaches", f"{breach_n:,}", "Recip. classified as brokered" if breach_n else "0 Breaches", delta_color="inverse" if breach_n else "normal", border=True)
     elif active_segment == SEG_SWEEP:
         s901_cap_b = broker_df["Sec. 901 Cap ($M)"].dropna().sum() / 1000.0
         med_atce = broker_df["Adj. TCE (%)"].median()
         med_buf = broker_df["T1 Buffer (bps)"].median()
-        k2.metric("Est. Sec. 901 Custodial Cap", f"${s901_cap_b:,.1f} B", "<$10B banks @ 20% Liab.", delta_color="off")
-        k3.metric("Median After-Tax Adj. TCE", f"{med_atce:.2f}%" if pd.notna(med_atce) else "N/A")
-        k4.metric("Median Tier 1 Buffer", f"+{med_buf:,.0f} bps" if pd.notna(med_buf) else "N/A")
+        k2.metric("Est. Sec. 901 Custodial Cap", f"${s901_cap_b:,.1f} B", "<$10B banks @ 20% Liab.", delta_color="off", border=True)
+        k3.metric("Median After-Tax Adj. TCE", f"{med_atce:.2f}%" if pd.notna(med_atce) else "N/A", border=True)
+        k4.metric("Median Tier 1 Buffer", f"+{med_buf:,.0f} bps" if pd.notna(med_buf) else "N/A", border=True)
     else:  # SEG_SURPLUS
         surplus_b = broker_df["Deposit Surplus ($M)"].dropna().sum() / 1000.0
         tot_rec_b = broker_df["Total Reciprocal ($M)"].dropna().sum() / 1000.0
         med_liq = broker_df["Liquid / Assets (%)"].median()
-        k2.metric("Combined Deposit Surplus", f"${surplus_b:,.1f} B")
-        k3.metric("Active Reciprocal Pool", f"${tot_rec_b:,.2f} B")
-        k4.metric("Median Liquid / Assets", f"{med_liq:.1f}%" if pd.notna(med_liq) else "N/A")
+        k2.metric("Combined Deposit Surplus", f"${surplus_b:,.1f} B", border=True)
+        k3.metric("Active Reciprocal Pool", f"${tot_rec_b:,.2f} B", border=True)
+        k4.metric("Median Liquid / Assets", f"{med_liq:.1f}%" if pd.notna(med_liq) else "N/A", border=True)
 
 # =============================================================================
 # COLUMN DEFINITIONS, STYLER & FORMATTER
@@ -1028,22 +1093,22 @@ def _jump_to_dossier(row: pd.Series) -> None:
 if broker_df.empty:
     st.info("No banks match the active segment filters and guardrails. Relax a threshold or switch segments above.")
 else:
-    col_left, col_right = st.columns([1.62, 1.0], gap="medium")
+    col_left, col_right = _columns_divided([1.62, 1.0], gap="medium")
 
     with col_left:
-        bd_col_view = st.segmented_control(
+        bd_col_view = _segmented_required(
             "Column Group",
             options=COL_GROUP_OPTS,
             default=seg_meta["default_col_group"],
             key=f"bd_v6_colgroup_{seg_key}",
             label_visibility="collapsed",
         )
-        if not bd_col_view:
-            bd_col_view = seg_meta["default_col_group"]
 
         display_cols = [c for c in _get_display_columns(active_segment, bd_col_view) if c in broker_df.columns]
         disp_df = broker_df[display_cols].copy()
-        active_fmt = {k: v for k, v in FMT_MAP.items() if k in disp_df.columns}
+        # Omit ProgressColumn keys from Styler .format() so native progress bars receive raw floats cleanly
+        _prog_cols = {"Target Score", "Recip. Cap Used (%)"}
+        active_fmt = {k: v for k, v in FMT_MAP.items() if k in disp_df.columns and k not in _prog_cols}
 
         tbl_event = st.dataframe(
             disp_df.style.apply(style_workstation_table, axis=None).format(active_fmt, na_rep="—"),
@@ -1060,9 +1125,19 @@ else:
                     width="medium",
                     help="Pinned on the left while scrolling horizontally. Check 1 row for Deep Playbook or 2+ rows for a Custom Execution Basket.",
                 ),
-                "Target Score": st.column_config.NumberColumn(
+                "Target Score": st.column_config.ProgressColumn(
                     "Target Score",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f",
                     help="0–100 segment-specific composite ranking (guardrail breaches penalized -35 pts).",
+                ),
+                "Recip. Cap Used (%)": st.column_config.ProgressColumn(
+                    "Recip. Cap Used (%)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    help="Utilization of 2026 ROAD Act Sec. 902 tiered non-brokered reciprocal cap (up to $30B).",
                 ),
                 "LCR Proxy (%) [Est]": st.column_config.NumberColumn(
                     "LCR Proxy (%) [Est]",
@@ -1137,34 +1212,40 @@ else:
             # Optimal list aggregate KPIs
             om1, om2, om3 = st.columns(3)
             if active_segment == SEG_DTC:
-                om1.metric(f"Top {len(opt_df)} <=1Y Wall", f"${opt_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.0f}M")
-                om2.metric("Combined Gap", f"${opt_df['Funding Gap ($M)'].clip(lower=0).sum():,.0f}M")
-                om3.metric("Med. NSFR [Est]", f"{opt_df['NSFR Proxy (%) [Est]'].median():.0f}%")
+                om1.metric(f"Top {len(opt_df)} <=1Y Wall", f"${opt_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.0f}M", border=True)
+                om2.metric("Combined Gap", f"${opt_df['Funding Gap ($M)'].clip(lower=0).sum():,.0f}M", border=True)
+                om3.metric("Med. NSFR [Est]", f"{opt_df['NSFR Proxy (%) [Est]'].median():.0f}%", border=True)
                 mini_cols = ["Bank Name", "State", "Target Score", "Brok. Mat ≤1Y ($M)", "NSFR Proxy (%) [Est]", "T1 Buffer (bps)"]
             elif active_segment == SEG_RECIP:
-                om1.metric(f"Top {len(opt_df)} Untapped 902", f"${opt_df['Untapped Sec. 902 ($M)'].dropna().sum() / 1000.0:,.1f}B")
-                om2.metric("Med. Uninsured", f"{opt_df['Uninsured (%)'].median():.1f}%")
-                om3.metric("Med. Pledged", f"{opt_df['Pledged Sec. (%)'].median():.1f}%")
+                om1.metric(f"Top {len(opt_df)} Untapped 902", f"${opt_df['Untapped Sec. 902 ($M)'].dropna().sum() / 1000.0:,.1f}B", border=True)
+                om2.metric("Med. Uninsured", f"{opt_df['Uninsured (%)'].median():.1f}%", border=True)
+                om3.metric("Med. Pledged", f"{opt_df['Pledged Sec. (%)'].median():.1f}%", border=True)
                 mini_cols = ["Bank Name", "State", "Target Score", "Untapped Sec. 902 ($M)", "Uninsured (%)", "Pledged Sec. (%)"]
             elif active_segment == SEG_SWEEP:
-                om1.metric(f"Top {len(opt_df)} Sec.901 Cap", f"${opt_df['Sec. 901 Cap ($M)'].dropna().sum():,.0f}M")
-                om2.metric("Med. Adj. TCE", f"{opt_df['Adj. TCE (%)'].median():.2f}%")
-                om3.metric("Med. T1 Buffer", f"+{opt_df['T1 Buffer (bps)'].median():.0f}bp")
+                om1.metric(f"Top {len(opt_df)} Sec.901 Cap", f"${opt_df['Sec. 901 Cap ($M)'].dropna().sum():,.0f}M", border=True)
+                om2.metric("Med. Adj. TCE", f"{opt_df['Adj. TCE (%)'].median():.2f}%", border=True)
+                om3.metric("Med. T1 Buffer", f"+{opt_df['T1 Buffer (bps)'].median():.0f}bp", border=True)
                 mini_cols = ["Bank Name", "State", "Target Score", "Adj. TCE (%)", "T1 Buffer (bps)", "Sec. 901 Cap ($M)"]
             else:
-                om1.metric(f"Top {len(opt_df)} Surplus", f"${opt_df['Deposit Surplus ($M)'].dropna().sum() / 1000.0:,.1f}B")
-                om2.metric("Med. Liq/Assets", f"{opt_df['Liquid / Assets (%)'].median():.1f}%")
-                om3.metric("Med. L/D", f"{opt_df['Loans / Dep (%)'].median():.1f}%")
+                om1.metric(f"Top {len(opt_df)} Surplus", f"${opt_df['Deposit Surplus ($M)'].dropna().sum() / 1000.0:,.1f}B", border=True)
+                om2.metric("Med. Liq/Assets", f"{opt_df['Liquid / Assets (%)'].median():.1f}%", border=True)
+                om3.metric("Med. L/D", f"{opt_df['Loans / Dep (%)'].median():.1f}%", border=True)
                 mini_cols = ["Bank Name", "State", "Target Score", "Deposit Surplus ($M)", "Liquid / Assets (%)", "Total Reciprocal ($M)"]
 
             mini_cols = [c for c in mini_cols if c in opt_df.columns]
             mini_fmt = {k: v for k, v in FMT_MAP.items() if k in mini_cols}
+            mini_fmt_clean = {k: v for k, v in mini_fmt.items() if k != "Target Score"}
             st.dataframe(
-                opt_df[mini_cols].style.format(mini_fmt, na_rep="—"),
+                opt_df[mini_cols].style.format(mini_fmt_clean, na_rep="—"),
                 width="stretch",
                 height=315,
                 hide_index=True,
                 key=f"bd_v6_opt_tbl_{seg_key}_{top_n_playbook}",
+                column_config={
+                    "Target Score": st.column_config.ProgressColumn(
+                        "Score", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                },
             )
 
             opt_export_cols = [c for c in EXPORT_COLS if c in opt_df.columns]
@@ -1215,9 +1296,9 @@ else:
             )
 
             bm1, bm2, bm3 = st.columns(3)
-            bm1.metric("Basket <=1Y Wall", f"${basket_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.1f}M")
-            bm2.metric("Untapped Sec. 902", f"${basket_df['Untapped Sec. 902 ($M)'].dropna().sum():,.0f}M")
-            bm3.metric("Med. Cost of Dep", f"{basket_df['Cost of Dep (%)'].median():.2f}%" if basket_df["Cost of Dep (%)"].notna().any() else "N/A")
+            bm1.metric("Basket <=1Y Wall", f"${basket_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.1f}M", border=True)
+            bm2.metric("Untapped Sec. 902", f"${basket_df['Untapped Sec. 902 ($M)'].dropna().sum():,.0f}M", border=True)
+            bm3.metric("Med. Cost of Dep", f"{basket_df['Cost of Dep (%)'].median():.2f}%" if basket_df["Cost of Dep (%)"].notna().any() else "N/A", border=True)
 
             if ea_hits > 0 or breach_hits > 0 or thin_buf > 0:
                 warn_bits = []
@@ -1260,23 +1341,11 @@ else:
             eo_cnt = int(r["Open Orders"]) if pd.notna(r["Open Orders"]) else 0
             t1_buf_v = float(r["T1 Buffer (bps)"]) if pd.notna(r["T1 Buffer (bps)"]) else float("nan")
             sec29_ok = (eo_cnt == 0) and pd.notna(t1_buf_v) and (t1_buf_v > 0)
-            pill_sec29 = (
-                "<span style='background:#DCFCE7;color:#166534;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;'>SEC. 29 WELL-CAP</span>"
-                if sec29_ok
-                else "<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;'>SEC. 29 CAUTION / ORDER</span>"
-            )
-            pill_ord = (
-                f"<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;margin-left:4px;'>{eo_cnt} OPEN ORDER ({r['Order Agency'] or 'REG'})</span>"
-                if eo_cnt > 0
-                else "<span style='background:#EFF3F6;color:#2B3F54;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;margin-left:4px;'>0 OPEN ORDERS</span>"
-            )
-
             st.markdown(
                 f"""
-                <div style="background:#1D262F;color:#FFFFFF;padding:11px 13px;border-radius:6px;margin-bottom:8px;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">
-                        <span style="font-size:0.68rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">SINGLE-BANK PLAYBOOK &nbsp;&bull;&nbsp; SCORE {r['Target Score']:.1f}/100</span>
-                        <span>{pill_sec29}{pill_ord}</span>
+                <div style="background:#1D262F;color:#FFFFFF;padding:11px 13px;border-radius:6px;margin-bottom:6px;">
+                    <div style="font-size:0.68rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                        SINGLE-BANK PLAYBOOK &nbsp;&bull;&nbsp; TARGET SCORE {r['Target Score']:.1f} / 100
                     </div>
                     <div style="font-size:1.10rem;font-weight:700;color:#FFFFFF;margin-top:3px;">
                         {r['Bank Name']}
@@ -1289,6 +1358,18 @@ else:
                 """,
                 unsafe_allow_html=True,
             )
+            badge_sec29 = ":green-badge[SEC. 29 WELL-CAP]" if sec29_ok else ":red-badge[SEC. 29 CAUTION / ORDER]"
+            badge_ord = (
+                f":red-badge[{eo_cnt} OPEN ORDER ({r['Order Agency'] or 'REG'})]"
+                if eo_cnt > 0
+                else ":gray-badge[0 OPEN ORDERS]"
+            )
+            badge_901 = (
+                ":blue-badge[SEC. 901 ELIGIBLE (<$10B)]"
+                if r.get("Sec. 901 Eligible") == "Yes (<$10B)"
+                else ":gray-badge[>=$10B ASSET TIER]"
+            )
+            st.markdown(f"{badge_sec29} {badge_ord} {badge_901}")
 
             # 2026 ROAD Act Sec. 902 Tiered Reciprocal Cap Meter (HTML progress bar)
             cap_m = float(r["Recip. Cap ($M)"]) if pd.notna(r["Recip. Cap ($M)"]) else 0.0
@@ -1320,14 +1401,14 @@ else:
 
             # 6 compact decision metrics
             d1, d2, d3 = st.columns(3)
-            d1.metric("Brok. Mat <=1Y", f"${r['Brok. Mat ≤1Y ($M)']:,.1f}M" if pd.notna(r["Brok. Mat ≤1Y ($M)"]) else "—")
-            d2.metric("NSFR Proxy [Est]", f"{r['NSFR Proxy (%) [Est]']:.0f}%" if pd.notna(r["NSFR Proxy (%) [Est]"]) else "—")
-            d3.metric("LCR Proxy [Est]", f"{r['LCR Proxy (%) [Est]']:.0f}%" if pd.notna(r["LCR Proxy (%) [Est]"]) else "—")
+            d1.metric("Brok. Mat <=1Y", f"${r['Brok. Mat ≤1Y ($M)']:,.1f}M" if pd.notna(r["Brok. Mat ≤1Y ($M)"]) else "—", border=True)
+            d2.metric("NSFR Proxy [Est]", f"{r['NSFR Proxy (%) [Est]']:.0f}%" if pd.notna(r["NSFR Proxy (%) [Est]"]) else "—", border=True)
+            d3.metric("LCR Proxy [Est]", f"{r['LCR Proxy (%) [Est]']:.0f}%" if pd.notna(r["LCR Proxy (%) [Est]"]) else "—", border=True)
 
             d4, d5, d6 = st.columns(3)
-            d4.metric("Adj. TCE (Post-Tax)", f"{r['Adj. TCE (%)']:.2f}%" if pd.notna(r["Adj. TCE (%)"]) else "—")
-            d5.metric("Uninsured / Pledged", f"{r['Uninsured (%)']:.0f}% / {r['Pledged Sec. (%)']:.0f}%" if (pd.notna(r["Uninsured (%)"]) and pd.notna(r["Pledged Sec. (%)"])) else "—")
-            d6.metric("Cost of Dep / FHLB", f"{r['Cost of Dep (%)']:.2f}% / {r['FHLB / Assets (%)']:.1f}%" if (pd.notna(r["Cost of Dep (%)"]) and pd.notna(r["FHLB / Assets (%)"])) else "—")
+            d4.metric("Adj. TCE (Post-Tax)", f"{r['Adj. TCE (%)']:.2f}%" if pd.notna(r["Adj. TCE (%)"]) else "—", border=True)
+            d5.metric("Uninsured / Pledged", f"{r['Uninsured (%)']:.0f}% / {r['Pledged Sec. (%)']:.0f}%" if (pd.notna(r["Uninsured (%)"]) and pd.notna(r["Pledged Sec. (%)"])) else "—", border=True)
+            d6.metric("Cost of Dep / FHLB", f"{r['Cost of Dep (%)']:.2f}% / {r['FHLB / Assets (%)']:.1f}%" if (pd.notna(r["Cost of Dep (%)"]) and pd.notna(r["FHLB / Assets (%)"])) else "—", border=True)
 
             # Dynamic Maker vs. Taker Action Card
             ltd_v = float(r["Loans / Dep (%)"]) if pd.notna(r["Loans / Dep (%)"]) else 0.0
