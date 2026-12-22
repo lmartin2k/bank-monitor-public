@@ -1,4 +1,27 @@
-"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6.2 — Segment Intelligence & Sizing Canvas).
+"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6.4 — Axis Title Spacing & High-Contrast Canvas).
+
+Enhancements in v6.4 (built non-destructively on v6.3):
+  - Eliminates Plotly axis-title / tick-number overlap on all 4 Segment Frontier Charts:
+      * Adds explicit `standoff=16` on both X-axis and Y-axis titles so the Y-axis title sits
+        well to the left of tick numbers and the X-axis title sits clearly below tick labels.
+      * Sets `automargin=True` on both axes, widens base margins (`l=68, b=58, r=16, t=66`),
+        and increases chart height to 325px for crisp, uncrowded spacing.
+
+Prior v6.3 Foundation:
+
+Enhancements in v6.3 (built non-destructively on v6.2):
+  - High-Contrast Typography Fix across the Segment Intelligence & Sizing Canvas and Playbook:
+      * Injects scoped high-contrast CSS darkening `st.metric` labels/values/deltas, widget labels,
+        slider ticks, and `st.caption` text to crisp dark slate/ink (`#0F172A` / `#1E293B`, opacity 1.0).
+      * Passes `theme=None` to `st.plotly_chart` and explicitly sets dark `#0F172A` / `#111827`
+        fonts on chart titles, axis titles, tick labels, legends, and boxed annotations so Streamlit
+        never washes out Plotly labels.
+      * Replaces faint `st.caption` outputs inside all 4 Segment Sizer boxes with crisp dark
+        `#0F172A` narrative summaries.
+      * Applies `style_workstation_table` + `ProgressColumn` to the State 2 Custom Execution Basket
+        mini-table for consistent bold dark readability.
+
+Prior v6.2 Foundation:
 
 Enhancements in v6.2 (built non-destructively on v6.1):
   - Eliminates State 1 right-pane redundancy (0 rows checked): replaces the duplicate Top-10/25
@@ -349,6 +372,56 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# High-contrast label & canvas typography overrides (prevents faint gray labels/deltas/captions)
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricLabel"] p,
+    [data-testid="stMetricLabel"] label {
+        color: #0F172A !important;
+        font-weight: 700 !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricValue"] div {
+        color: #0F172A !important;
+        font-weight: 800 !important;
+    }
+    [data-testid="stMetricDelta"],
+    [data-testid="stMetricDelta"] div,
+    [data-testid="stMetricDelta"] svg {
+        color: #1E293B !important;
+        font-weight: 600 !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stWidgetLabel"],
+    [data-testid="stWidgetLabel"] p,
+    [data-testid="stWidgetLabel"] label {
+        color: #0F172A !important;
+        font-weight: 600 !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stCaptionContainer"],
+    [data-testid="stCaptionContainer"] p {
+        color: #1E293B !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stTickBarMin"],
+    [data-testid="stTickBarMax"],
+    [data-testid="stThumbValue"] {
+        color: #0F172A !important;
+        font-weight: 600 !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        border-color: #94A3B8 !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 quarters = get_available_quarters()
 states_list = get_available_states()
 avail_cols = get_metrics_columns()
@@ -394,7 +467,7 @@ if st.session_state.get("_bd_v6_applied_lens") != _active_lens_key:
 if _lens_profile is not None and _lens_profile.key != "Full Platform":
     st.markdown(
         f":blue-badge[{_lens_profile.short_label} Lens] &nbsp; "
-        f"<span style='font-size:0.80rem;color:#475569;'>{_lens_profile.liquidity_lead_note}</span>",
+        f"<span style='font-size:0.80rem;color:#0F172A;font-weight:500;'>{_lens_profile.liquidity_lead_note}</span>",
         unsafe_allow_html=True,
     )
 
@@ -1087,7 +1160,7 @@ FMT_MAP = {
 # SEGMENT-SPECIFIC FRONTIER SCATTER CHARTS (STATE 1 INTELLIGENCE CANVAS)
 # =============================================================================
 def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
-    """Builds a compact, high-signal Plotly scatter frontier tailored to the active market segment."""
+    """Builds a compact, high-contrast Plotly scatter frontier tailored to the active market segment."""
     if df.empty:
         return None
 
@@ -1095,14 +1168,78 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
     plot_df = df.sort_values(by=["Target Score", "Assets ($M)"], ascending=[False, False]).head(300).copy()
     plot_df["_pass_lbl"] = np.where(plot_df["_guardrail_pass"], "Guardrail Clean", "Watch / Order")
 
-    common_layout = dict(
-        height=275,
-        margin=dict(l=8, r=8, t=34, b=8),
-        plot_bgcolor="#F8FAFC",
-        paper_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Inter, sans-serif", size=11, color="#1D262F"),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, title_text="", font=dict(size=10)),
-    )
+    ink = "#0F172A"
+    sub_ink = "#1E293B"
+    grid_col = "#CBD5E1"
+    axis_col = "#475569"
+
+    def _apply_dark_chrome(fig, title_txt: str, x_title: str, y_title: str):
+        fig.update_layout(
+            height=325,
+            margin=dict(l=68, r=16, t=66, b=58),
+            plot_bgcolor="#F8FAFC",
+            paper_bgcolor="#FFFFFF",
+            font=dict(family="Inter, sans-serif", size=11.5, color=ink),
+            title=dict(
+                text=f"<b>{title_txt}</b>",
+                x=0.01,
+                xanchor="left",
+                y=0.97,
+                yanchor="top",
+                font=dict(family="Inter, sans-serif", size=13, color=ink),
+            ),
+            legend=dict(
+                orientation="h",
+                yanchor="bottom",
+                y=1.02,
+                xanchor="left",
+                x=0.0,
+                title_text="",
+                font=dict(family="Inter, sans-serif", size=10.5, color=ink),
+                bgcolor="rgba(255,255,255,0.85)",
+            ),
+            hoverlabel=dict(
+                bgcolor="#0F172A",
+                bordercolor="#334155",
+                font=dict(family="Inter, sans-serif", size=11, color="#FFFFFF"),
+            ),
+        )
+        fig.update_xaxes(
+            title=dict(
+                text=f"<b>{x_title}</b>",
+                font=dict(size=11.5, color=ink),
+                standoff=16,
+            ),
+            tickfont=dict(size=10.5, color=sub_ink),
+            automargin=True,
+            ticks="outside",
+            ticklen=4,
+            tickcolor=axis_col,
+            showgrid=True,
+            gridcolor=grid_col,
+            linecolor=axis_col,
+            linewidth=1.2,
+            zeroline=False,
+        )
+        fig.update_yaxes(
+            title=dict(
+                text=f"<b>{y_title}</b>",
+                font=dict(size=11.5, color=ink),
+                standoff=16,
+            ),
+            tickfont=dict(size=10.5, color=sub_ink),
+            automargin=True,
+            ticks="outside",
+            ticklen=4,
+            tickcolor=axis_col,
+            showgrid=True,
+            gridcolor=grid_col,
+            linecolor=axis_col,
+            linewidth=1.2,
+            zeroline=False,
+        )
+        fig.update_traces(marker=dict(opacity=0.86, line=dict(width=0.9, color="#0F172A")))
+        return fig
 
     if segment == SEG_DTC:
         p = plot_df.dropna(subset=["NSFR Proxy (%) [Est]", "Cost of Dep (%)"]).copy()
@@ -1114,7 +1251,7 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
         p["_cohort"] = np.where(
             (~p["_guardrail_pass"]),
             "Watch / Order",
-            np.where(p["NSFR Proxy (%) [Est]"] < 100.0, "Clean · NSFR <100% (>1Y Need)", "Clean · NSFR >=100%"),
+            np.where(p["NSFR Proxy (%) [Est]"] < 100.0, "Clean · NSFR <100%", "Clean · NSFR >=100%"),
         )
         fig = px.scatter(
             p,
@@ -1124,9 +1261,9 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
             size_max=22,
             color="_cohort",
             color_discrete_map={
-                "Clean · NSFR <100% (>1Y Need)": "#1D4ED8",
-                "Clean · NSFR >=100%": "#2B3F54",
-                "Watch / Order": "#DC2626",
+                "Clean · NSFR <100%": "#1D4ED8",
+                "Clean · NSFR >=100%": "#1E293B",
+                "Watch / Order": "#B91C1C",
             },
             hover_name="Bank Name",
             hover_data={
@@ -1141,12 +1278,22 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
                 "_sz": False,
                 "_cohort": False,
             },
-            labels={"_nsfr_plot": "NSFR Proxy (%) [Est]", "_cod_plot": "Cost of Dep (%)"},
         )
-        fig.add_vline(x=100.0, line_dash="dash", line_color="#1D4ED8", line_width=1.2)
-        fig.add_annotation(x=99.0, y=p["_cod_plot"].max(), text="← >1Y CD Need", showarrow=False, xanchor="right", font=dict(size=9.5, color="#1D4ED8"))
-        fig.update_layout(title=dict(text="Funding Urgency vs. Cost (Size = <=1Y Wall)", font=dict(size=12)), **common_layout)
-        return fig
+        fig.add_vline(x=100.0, line_dash="dash", line_color="#1E3A8A", line_width=1.4)
+        fig.add_annotation(
+            x=99.0,
+            y=float(p["_cod_plot"].max()),
+            text="<b>← >1Y CD Need</b>",
+            showarrow=False,
+            xanchor="right",
+            yanchor="top",
+            bgcolor="rgba(255,255,255,0.92)",
+            bordercolor="#1E3A8A",
+            borderwidth=0.8,
+            borderpad=2,
+            font=dict(size=10, color="#1E3A8A"),
+        )
+        return _apply_dark_chrome(fig, "Funding Urgency vs. Cost (Size = <=1Y Wall)", "NSFR Proxy (%) [Est]", "Cost of Dep (%)")
 
     if segment == SEG_RECIP:
         p = plot_df.dropna(subset=["_unused902_to_unins_pct", "Pledged Sec. (%)"]).copy()
@@ -1167,9 +1314,9 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
             size_max=22,
             color="_cohort",
             color_discrete_map={
-                "Clean Sec. 902 Target": "#166534",
-                "RCONG803 Breach (>$0)": "#DC2626",
-                "Watch / Order": "#D97706",
+                "Clean Sec. 902 Target": "#15803D",
+                "RCONG803 Breach (>$0)": "#B91C1C",
+                "Watch / Order": "#B45309",
             },
             hover_name="Bank Name",
             hover_data={
@@ -1182,13 +1329,23 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
                 "_sz": False,
                 "_cohort": False,
             },
-            labels={"_unused902_to_unins_pct": "Unused Sec. 902 / Uninsured (%)"},
         )
-        fig.add_vline(x=100.0, line_dash="dash", line_color="#166534", line_width=1.2)
-        fig.add_hline(y=40.0, line_dash="dot", line_color="#475569", line_width=1.0)
-        fig.add_annotation(x=102.0, y=min(98.0, float(p["Pledged Sec. (%)"].max())), text="100%+ Coverable & High Pledged ↗", showarrow=False, xanchor="left", font=dict(size=9.5, color="#166534"))
-        fig.update_layout(title=dict(text="Sec. 902 Coverage vs. Pledged Collateral (Size = Runway)", font=dict(size=12)), **common_layout)
-        return fig
+        fig.add_vline(x=100.0, line_dash="dash", line_color="#14532D", line_width=1.4)
+        fig.add_hline(y=40.0, line_dash="dot", line_color="#334155", line_width=1.2)
+        fig.add_annotation(
+            x=103.0,
+            y=min(98.0, float(p["Pledged Sec. (%)"].max())),
+            text="<b>100%+ Coverable & High Pledged ↗</b>",
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="rgba(255,255,255,0.92)",
+            bordercolor="#14532D",
+            borderwidth=0.8,
+            borderpad=2,
+            font=dict(size=10, color="#14532D"),
+        )
+        return _apply_dark_chrome(fig, "Sec. 902 Coverage vs. Pledged Collateral (Size = Runway)", "Unused Sec. 902 / Uninsured (%)", "Pledged Sec. (%)")
 
     if segment == SEG_SWEEP:
         p = plot_df.dropna(subset=["Adj. TCE (%)", "T1 Buffer (bps)"]).copy()
@@ -1214,9 +1371,9 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
             size_max=22,
             color="_cohort",
             color_discrete_map={
-                "Fortress <$10B (Sec. 901)": "#166534",
+                "Fortress <$10B (Sec. 901)": "#15803D",
                 "Eligible <$10B (Sec. 901)": "#1D4ED8",
-                "Large (>=$10B) / Watch": "#64748B",
+                "Large (>=$10B) / Watch": "#334155",
             },
             hover_name="Bank Name",
             hover_data={
@@ -1231,13 +1388,23 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
                 "_sz": False,
                 "_cohort": False,
             },
-            labels={"_atce_plot": "After-Tax Adj. TCE (%)", "_buf_plot": "Tier 1 Buffer (bps)"},
         )
-        fig.add_vline(x=9.0, line_dash="dash", line_color="#166534", line_width=1.2)
-        fig.add_hline(y=200.0, line_dash="dot", line_color="#166534", line_width=1.0)
-        fig.add_annotation(x=9.2, y=float(p["_buf_plot"].max()), text="Fortress Zone ↗", showarrow=False, xanchor="left", font=dict(size=9.5, color="#166534"))
-        fig.update_layout(title=dict(text="Fortress Durability Frontier (Size = Sec. 901 Cap)", font=dict(size=12)), **common_layout)
-        return fig
+        fig.add_vline(x=9.0, line_dash="dash", line_color="#14532D", line_width=1.4)
+        fig.add_hline(y=200.0, line_dash="dot", line_color="#14532D", line_width=1.2)
+        fig.add_annotation(
+            x=9.2,
+            y=float(p["_buf_plot"].max()),
+            text="<b>Fortress Zone ↗</b>",
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="rgba(255,255,255,0.92)",
+            bordercolor="#14532D",
+            borderwidth=0.8,
+            borderpad=2,
+            font=dict(size=10, color="#14532D"),
+        )
+        return _apply_dark_chrome(fig, "Fortress Durability Frontier (Size = Sec. 901 Cap)", "After-Tax Adj. TCE (%)", "Tier 1 Buffer (bps)")
 
     # SEG_SURPLUS
     p = plot_df.dropna(subset=["Loans / Dep (%)", "Liquid / Assets (%)"]).copy()
@@ -1259,7 +1426,7 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
         color="_cohort",
         color_discrete_map={
             "Active Network Placer": "#1D4ED8",
-            "Greenfield Surplus ($0 Net)": "#166534",
+            "Greenfield Surplus ($0 Net)": "#15803D",
         },
         hover_name="Bank Name",
         hover_data={
@@ -1273,10 +1440,9 @@ def _build_segment_frontier_chart(df: pd.DataFrame, segment: str):
             "_cohort": False,
         },
     )
-    fig.add_vline(x=65.0, line_dash="dot", line_color="#475569", line_width=1.0)
-    fig.add_hline(y=25.0, line_dash="dot", line_color="#166534", line_width=1.0)
-    fig.update_layout(title=dict(text="Surplus Cash vs. Network Adoption (Size = Surplus $M)", font=dict(size=12)), **common_layout)
-    return fig
+    fig.add_vline(x=65.0, line_dash="dot", line_color="#334155", line_width=1.2)
+    fig.add_hline(y=25.0, line_dash="dot", line_color="#14532D", line_width=1.2)
+    return _apply_dark_chrome(fig, "Surplus Cash vs. Network Adoption (Size = Surplus $M)", "Loans / Dep (%)", "Liquid / Assets (%)")
 
 
 # =============================================================================
@@ -1392,13 +1558,13 @@ else:
             st.markdown(
                 f"""
                 <div style="background:#1D262F;color:#FFFFFF;padding:10px 13px;border-radius:6px;margin-bottom:8px;">
-                    <div style="font-size:0.69rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                    <div style="font-size:0.69rem;color:#E2E8F0;font-weight:700;letter-spacing:0.05em;">
                         SEGMENT INTELLIGENCE &amp; SIZING CANVAS &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
                     </div>
                     <div style="font-size:1.03rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
                         {active_segment}
                     </div>
-                    <div style="font-size:0.75rem;color:#DCE5EC;margin-top:2px;">
+                    <div style="font-size:0.75rem;color:#F8FAFC;margin-top:2px;">
                         {seg_meta["maker_goal"] if is_maker else seg_meta["taker_goal"]}
                     </div>
                 </div>
@@ -1411,9 +1577,10 @@ else:
             if frontier_fig is not None:
                 st.plotly_chart(
                     frontier_fig,
+                    theme=None,
                     width="stretch",
                     config={"displayModeBar": False},
-                    key=f"bd_v62_frontier_{seg_key}_{b_selected_q}",
+                    key=f"bd_v64_frontier_{seg_key}_{b_selected_q}",
                 )
 
             # 2. Three Actionable Cohort Buckets (Full Matching Universe — Zero Duplication)
@@ -1443,9 +1610,11 @@ else:
                         hit_pos = int((cum_wall < float(target_pipe_m)).sum()) + 1
                         slate_df = sized_df.head(min(hit_pos, len(sized_df)))
                         slate_wall = pd.to_numeric(slate_df["Brok. Mat ≤1Y ($M)"], errors="coerce").sum()
-                        st.caption(
-                            f"**{len(slate_df):,} clean issuers** cover **${slate_wall:,.0f}M** of <=1Y rollovers "
-                            f"(out of **{len(sized_df):,}** qualified banks with >=${min_wall_m:,}M walls)."
+                        st.markdown(
+                            f"<div style='font-size:0.84rem;color:#0F172A;font-weight:500;margin:4px 0 8px 0;line-height:1.4;'>"
+                            f"<strong>{len(slate_df):,} clean issuers</strong> cover <strong>${slate_wall:,.0f}M</strong> of &le;1Y rollovers "
+                            f"(out of <strong>{len(sized_df):,}</strong> qualified banks with &ge;${min_wall_m:,}M walls).</div>",
+                            unsafe_allow_html=True,
                         )
                         st.download_button(
                             f"Export Sized Calling List ({len(slate_df):,} Banks CSV)",
@@ -1456,7 +1625,7 @@ else:
                             key="bd_v62_dl_dtc_sized",
                         )
                     else:
-                        st.caption("No guardrail-clean banks meet this minimum <=1Y rollover wall.")
+                        st.markdown("<div style='font-size:0.83rem;color:#0F172A;font-weight:600;margin:4px 0;'>No guardrail-clean banks meet this minimum &le;1Y rollover wall.</div>", unsafe_allow_html=True)
 
             elif active_segment == SEG_RECIP:
                 c_cov = broker_df[pd.to_numeric(broker_df["_unused902_to_unins_pct"], errors="coerce") >= 100.0]
@@ -1482,9 +1651,11 @@ else:
                             pd.to_numeric(sized_df["Untapped Sec. 902 ($M)"], errors="coerce").fillna(0.0),
                         )
                         sized_df["Est. Convertible ($M)"] = est_conv_m.round(1)
-                        st.caption(
-                            f"**{len(sized_df):,} clean banks** unlock **${est_conv_m.sum()/1000.0:,.1f}B** in non-brokered "
-                            f"Sec. 902 capacity at {conv_pct}% uninsured conversion (median pledged: {sized_df['Pledged Sec. (%)'].median():.0f}%)."
+                        st.markdown(
+                            f"<div style='font-size:0.84rem;color:#0F172A;font-weight:500;margin:4px 0 8px 0;line-height:1.4;'>"
+                            f"<strong>{len(sized_df):,} clean banks</strong> unlock <strong>${est_conv_m.sum()/1000.0:,.1f}B</strong> in non-brokered "
+                            f"Sec. 902 capacity at {conv_pct}% uninsured conversion (median pledged: <strong>{sized_df['Pledged Sec. (%)'].median():.0f}%</strong>).</div>",
+                            unsafe_allow_html=True,
                         )
                         dl_cols = [c for c in ["Bank Name", "FDIC Cert", "State", "Est. Convertible ($M)"] + exp_cols if c in sized_df.columns]
                         dl_cols = list(dict.fromkeys(dl_cols))
@@ -1497,7 +1668,7 @@ else:
                             key="bd_v62_dl_rec_sized",
                         )
                     else:
-                        st.caption("No clean banks meet this minimum untapped Sec. 902 runway.")
+                        st.markdown("<div style='font-size:0.83rem;color:#0F172A;font-weight:600;margin:4px 0;'>No clean banks meet this minimum untapped Sec. 902 runway.</div>", unsafe_allow_html=True)
 
             elif active_segment == SEG_SWEEP:
                 is901_all = broker_df["Sec. 901 Eligible"] == "Yes (<$10B)"
@@ -1527,9 +1698,11 @@ else:
                         n_need = int((cum_cap < float(prog_m)).sum()) + 1
                         slate_df = sized_df.head(min(n_need, len(sized_df)))
                         tot_cov = slate_df["Program Ticket Cap ($M)"].sum()
-                        st.caption(
-                            f"Minimum **{len(slate_df):,} top-ranked clean banks** absorb **${tot_cov:,.0f}M** "
-                            f"at a {max_liab_pct}% internal liability limit (of {len(sized_df):,} eligible banks)."
+                        st.markdown(
+                            f"<div style='font-size:0.84rem;color:#0F172A;font-weight:500;margin:4px 0 8px 0;line-height:1.4;'>"
+                            f"Minimum <strong>{len(slate_df):,} top-ranked clean banks</strong> absorb <strong>${tot_cov:,.0f}M</strong> "
+                            f"at a {max_liab_pct}% internal liability limit (of <strong>{len(sized_df):,}</strong> eligible banks).</div>",
+                            unsafe_allow_html=True,
                         )
                         dl_cols = list(dict.fromkeys([c for c in ["Bank Name", "FDIC Cert", "State", "Program Ticket Cap ($M)"] + exp_cols if c in slate_df.columns]))
                         st.download_button(
@@ -1541,7 +1714,7 @@ else:
                             key="bd_v62_dl_swp_sized",
                         )
                     else:
-                        st.caption("No guardrail-clean banks match current sweep durability filters.")
+                        st.markdown("<div style='font-size:0.83rem;color:#0F172A;font-weight:600;margin:4px 0;'>No guardrail-clean banks match current sweep durability filters.</div>", unsafe_allow_html=True)
 
             else:  # SEG_SURPLUS
                 act_mask = (
@@ -1583,9 +1756,11 @@ else:
                         sized_df = sized_df[~cp_act]
 
                     if not sized_df.empty:
-                        st.caption(
-                            f"**{len(sized_df):,} clean surplus banks** hold **${sized_df['Deposit Surplus ($M)'].sum()/1000.0:,.1f}B** "
-                            f"in combined deposit surplus (median L/D: {sized_df['Loans / Dep (%)'].median():.1f}%)."
+                        st.markdown(
+                            f"<div style='font-size:0.84rem;color:#0F172A;font-weight:500;margin:4px 0 8px 0;line-height:1.4;'>"
+                            f"<strong>{len(sized_df):,} clean surplus banks</strong> hold <strong>${sized_df['Deposit Surplus ($M)'].sum()/1000.0:,.1f}B</strong> "
+                            f"in combined deposit surplus (median L/D: <strong>{sized_df['Loans / Dep (%)'].median():.1f}%</strong>).</div>",
+                            unsafe_allow_html=True,
                         )
                         st.download_button(
                             f"Export Partner List ({len(sized_df):,} Banks CSV)",
@@ -1596,7 +1771,7 @@ else:
                             key="bd_v62_dl_sur_sized",
                         )
                     else:
-                        st.caption("No clean surplus banks match this cohort and minimum surplus.")
+                        st.markdown("<div style='font-size:0.83rem;color:#0F172A;font-weight:600;margin:4px 0;'>No clean surplus banks match this cohort and minimum surplus.</div>", unsafe_allow_html=True)
 
             # 4. Full-Universe Quick Search-to-Jump Dossier Launcher
             jump_options = (
@@ -1631,13 +1806,13 @@ else:
             st.markdown(
                 f"""
                 <div style="background:#1D262F;color:#FFFFFF;padding:10px 13px;border-radius:6px;margin-bottom:8px;">
-                    <div style="font-size:0.69rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                    <div style="font-size:0.69rem;color:#E2E8F0;font-weight:700;letter-spacing:0.05em;">
                         CUSTOM EXECUTION BASKET ({n_sel} BANKS SELECTED) &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
                     </div>
                     <div style="font-size:1.05rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
                         Combined Basket Capacity &amp; Compliance Roll-Up
                     </div>
-                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                    <div style="font-size:0.76rem;color:#F8FAFC;margin-top:2px;">
                         Combined Assets: <strong>${basket_df['Assets ($M)'].sum() / 1000.0:,.2f}B</strong> &nbsp;|&nbsp;
                         Avg Target Score: <strong>{basket_df['Target Score'].mean():.1f}</strong>
                     </div>
@@ -1664,13 +1839,19 @@ else:
                 st.success(f"ALL CLEAR: All {n_sel} selected banks pass Sec. 29 buffer, 0 Open Orders, and clean Reciprocal status.")
 
             b_cols = [c for c in ["Bank Name", "State", "Target Score", "Brok. Mat ≤1Y ($M)", "Untapped Sec. 902 ($M)", "T1 Buffer (bps)", "Cost of Dep (%)"] if c in basket_df.columns]
-            b_fmt = {k: v for k, v in FMT_MAP.items() if k in b_cols}
+            b_fmt = {k: v for k, v in FMT_MAP.items() if k in b_cols and k != "Target Score"}
             st.dataframe(
-                basket_df[b_cols].style.format(b_fmt, na_rep="—"),
+                basket_df[b_cols].style.apply(style_workstation_table, axis=None).format(b_fmt, na_rep="—"),
                 width="stretch",
                 height=300,
                 hide_index=True,
                 key=f"bd_v6_basket_tbl_{seg_key}_{n_sel}",
+                column_config={
+                    "Bank Name": st.column_config.TextColumn("Bank Name", pinned=True),
+                    "Target Score": st.column_config.ProgressColumn(
+                        "Target Score", min_value=0.0, max_value=100.0, format="%.1f"
+                    ),
+                },
             )
 
             exp_cols = [c for c in EXPORT_COLS if c in basket_df.columns]
@@ -1695,13 +1876,13 @@ else:
             st.markdown(
                 f"""
                 <div style="background:#1D262F;color:#FFFFFF;padding:11px 13px;border-radius:6px;margin-bottom:6px;">
-                    <div style="font-size:0.68rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                    <div style="font-size:0.68rem;color:#E2E8F0;font-weight:700;letter-spacing:0.05em;">
                         SINGLE-BANK PLAYBOOK &nbsp;&bull;&nbsp; TARGET SCORE {r['Target Score']:.1f} / 100
                     </div>
                     <div style="font-size:1.10rem;font-weight:700;color:#FFFFFF;margin-top:3px;">
                         {r['Bank Name']}
                     </div>
-                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                    <div style="font-size:0.76rem;color:#F8FAFC;margin-top:2px;">
                         Cert #{cert_disp} &bull; {r['State'] or 'US'} &bull; Assets: <strong>${r['Assets ($M)']:,.1f}M</strong> &bull;
                         Regime: <strong>{r['Capital Framework']}</strong> ({t1_buf_v:+.0f} bps vs floor)
                     </div>
@@ -1741,7 +1922,7 @@ else:
                     <div style="background:#E2E8F0;border-radius:4px;height:9px;margin:5px 0;overflow:hidden;">
                         <div style="background:{bar_col};width:{bar_w:.1f}%;height:100%;"></div>
                     </div>
-                    <div style="display:flex;justify-content:space-between;font-size:0.73rem;color:#475569;">
+                    <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:#0F172A;font-weight:600;">
                         <span>Untapped Runway: <strong>${untapped_m:,.1f}M</strong></span>
                         <span>RCONG803 Breach: <strong style="color:{'#B91C1C' if brecip_v > 0 else '#166534'};">${brecip_v:,.1f}M</strong></span>
                     </div>
