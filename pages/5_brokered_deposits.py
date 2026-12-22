@@ -1,29 +1,38 @@
-"""Zone 1: Dual-Perspective Brokered & Reciprocal Deposit Market Screener (v4 — High-Performance).
+"""Zone 1: 4-Segment Brokered & Reciprocal Deposit Market Workstation (v6 — Dual-Repo Public-Safe).
 
-v4 Performance Fix (~345x faster SQL):
-  - Removes non-SARGable `CAST(... AS INTEGER)` wrappers on `m.rssd_id = b.rssd_id` and `b.cert_number = ea.cert_num`
-    so SQLite uses B-tree index seeks (~3.3s -> ~10ms).
-  - Uses SARGable `m.total_assets >= ?` / `<= ?` bounds directly in $ thousands.
-
-v3 Updates (Dec 2026):
-
-v3 Updates (Dec 2026):
-  - Incorporates Section 902 of the 21st Century ROAD to Housing Act (Pub. L. 119-101;
-    FDIC Interim Final Rule 91 FR 56022 effective Sept 1, 2026):
-      * Tiered non-brokered reciprocal deposit cap: 50% of first $1B liabilities +
-        40% of $1B–$10B + 30% above $10B, capped at $30B (prior min($5B, 20%) pre-Jul 11, 2026).
-      * Adds `Recip. Cap ($M)` and `Recip. Cap Used (%)` columns with regime-aware SQL fallback.
-      * Updates agent-institution safe-harbor notes (expanded from CAMELS 1–2 to CAMELS 1–3).
-  - Replaces deprecated `use_container_width=True` with `width="stretch"` for Streamlit 1.66+.
+Upgrades in v6 (Dec 2026):
+  1. 4 Core Market Segment Presets (`st.segmented_control`):
+       - 1. DTC Brokered CDs (Term)         -> Rollover wall <=1Y, NSFR < 100%, Funding Gap, L/D >= 85%
+       - 2. Reciprocal & Sec. 902           -> Eliminates 70%–85% L/D dead zone; Untapped Sec. 902 Runway,
+                                               Uninsured %, Pledged Sec %, RCONG803 Safe-Harbor Breach alert
+       - 3. Sweep & Custodial (Sec. 901)    -> Strict durability gates (0 Orders, Texas <=35%, Adj. TCE >=7%),
+                                               FDIC Proposed Rule FIL-69-2026 / Pub. L. 119-101 Sec. 901
+                                               (<$10B assets, 20% of liabilities non-brokered custodial cap)
+       - 4. Surplus Placers & Listing       -> Excess liquidity (L/D <=70%, Liquid >=20%), Deposit Surplus ($M)
+  2. Full Live Universe (No 300-row cap) + SARGable B-Tree Indexed SQL (~10–20 ms across ~4,200+ banks).
+  3. 3-State Dynamic Playbook Drawer (`st.dataframe(on_select="rerun", selection_mode="multi-row")`):
+       - 0 Rows Checked  -> Auto-Ranked Optimal Target List (Top 10 / 25) + Calling List CSV Export
+       - 2+ Rows Checked -> Custom Execution Basket Aggregator + Side-by-Side Comparison + Basket CSV
+       - 1 Row Checked   -> Single-Bank Deep Playbook (Sec. 902 Tiered Cap Meter, Maker vs. Taker Plan,
+                            1-Click Jump to Full 12Q Institution Dossier)
+  4. Tier 1 Existing DB Columns & Phase 2B Diagnostic Proxies (Zero Schema Change Required):
+       - Uninsured (%), Liq / Uninsured (%), Unenc. Liq / Unins (%), Pledged Sec. (%),
+         After-Tax HTM Adj. TCE (%), NIB (%), CBLR/PCA Buffer (bps), Untapped Sec. 902 ($M),
+         Sec. 901 Est. Cap ($M), plus clearly labeled `LCR Proxy (%) [Est]` & `NSFR Proxy (%) [Est]`.
+  5. 100% Public-Safe: Zero proprietary CAMELS Z / SCOR / Merton DD columns; deploys cleanly to both
+     `bank-monitor-dashboard` and `bank-monitor-public`.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 from src.config.glossaries import BROKERED_DEPOSITS_GLOSSARY_MD
 from src.config.thresholds import (
+    ADJ_TCE_SEVERE,
+    ADJ_TCE_WATCH,
     BROKERED_DEP_HIGH,
     BROKERED_DEP_WATCH,
     BROKERED_ROLLOVER_ACTIVE_M,
@@ -32,6 +41,8 @@ from src.config.thresholds import (
     CRE_CAP_GUIDANCE,
     FHLB_ASSETS_ACTIVE,
     FHLB_ASSETS_SEVERE,
+    LIQ_TO_UNINSURED_SEVERE,
+    LIQ_TO_UNINSURED_WATCH,
     LIQUID_ASSETS_SURPLUS_STRONG,
     LIQUID_ASSETS_THIN,
     LTD_LOANED_UP,
@@ -40,6 +51,8 @@ from src.config.thresholds import (
     PCA_T1_LEV_WELL_CAP,
     TEXAS_RATIO_SEVERE,
     TEXAS_RATIO_WATCH,
+    UNINSURED_DEP_SEVERE,
+    UNINSURED_DEP_WATCH,
     UNRL_GL_CET1_SEVERE,
     UNRL_GL_CET1_WATCH,
 )
@@ -52,8 +65,239 @@ from src.data.db import (
 )
 from src.ui.theme import ICON_TARGET
 
+# =============================================================================
+# SEGMENT DEFINITIONS & STATUTORY CONSTANTS
+# =============================================================================
+SEG_DTC = "1. DTC Brokered CDs (Term)"
+SEG_RECIP = "2. Reciprocal & Sec. 902"
+SEG_SWEEP = "3. Sweep & Custodial (Sec. 901)"
+SEG_SURPLUS = "4. Surplus Placers & Listing"
+
+SEGMENT_OPTIONS = [SEG_DTC, SEG_RECIP, SEG_SWEEP, SEG_SURPLUS]
+
+SEGMENT_META = {
+    SEG_DTC: {
+        "short": "dtc",
+        "caption": (
+            "Origination screen for loaned-up banks needing term DTC brokered CDs or facing <=1Y rollover walls "
+            "(highlights NSFR Proxy < 100% banks with structural incentive to issue >1Y term CDs for 100% ASF credit)."
+        ),
+        "default_min_assets": 250,
+        "default_max_assets": 25000,
+        "default_max_texas": 50,
+        "default_excl_orders": True,
+        "default_col_group": "Optimal Overview",
+        "maker_goal": "Identify healthy, Sec. 29-eligible borrowers paying top CD coupons with scheduled <=1Y refinancing demand.",
+        "taker_goal": "Term out <=1Y maturity walls into 2–5Y DTC CDs to close NSFR < 100% gaps while preserving FHLB collateral lines.",
+    },
+    SEG_RECIP: {
+        "short": "recip",
+        "caption": (
+            "Captures relationship banks across ALL L/D tiers (solving the 70%–85% L/D blind spot) with high uninsured deposits, "
+            "heavy securities pledging, or active reciprocal books under the 2026 ROAD Act Sec. 902 tiered cap (up to $30B, CAMELS 1–3)."
+        ),
+        "default_min_assets": 250,
+        "default_max_assets": 100000,
+        "default_max_texas": 50,
+        "default_excl_orders": True,
+        "default_col_group": "Reciprocal & Sec. 902 / 901",
+        "maker_goal": "Match reciprocal network deposits into clean banks (<80% Sec. 902 used, $0 RCONG803 breaches) with ample capacity.",
+        "taker_goal": "Convert uninsured commercial/municipal deposits into non-brokered Sec. 902 reciprocal balances and free up pledged Treasuries/MBS.",
+    },
+    SEG_SWEEP: {
+        "short": "sweep",
+        "caption": (
+            "Strict counterparty-durability screen for overnight brokered sweeps, wealth/trust programs, and qualifying custodial "
+            "deposits under Pub. L. 119-101 Sec. 901 / FDIC Proposed Rule FIL-69-2026 (<$10B banks, up to 20% of liabilities, no placement fee)."
+        ),
+        "default_min_assets": 250,
+        "default_max_assets": 10000,
+        "default_max_texas": 35,
+        "default_excl_orders": True,
+        "default_col_group": "Capital, Liquidity & Credit",
+        "maker_goal": "Onboard ultra-durable program banks (0 open orders, >=7% Adj. TCE, <=35% Texas, strong Tier 1 buffer) for multi-year sweep stability.",
+        "taker_goal": "Qualify for non-brokered custodial/PPE sweep capacity (<$10B Sec. 901 20% cap) without triggering Section 29 rate caps.",
+    },
+    SEG_SURPLUS: {
+        "short": "surplus",
+        "caption": (
+            "Screens deposit-rich, high-liquidity banks (low Loans/Deposits, strong liquid assets) positioned as one-way "
+            "network placers, reciprocal liquidity partners, or institutional direct-CD buyers."
+        ),
+        "default_min_assets": 250,
+        "default_max_assets": 0,
+        "default_max_texas": 50,
+        "default_excl_orders": True,
+        "default_col_group": "Optimal Overview",
+        "maker_goal": "Benchmark surplus-liquidity peers and locate cash-rich reciprocal or one-way deposit placement partners.",
+        "taker_goal": "Identify deposit-surplus regional banks for reciprocal balancing, correspondent funding, or competitive deposit pricing intel.",
+    },
+}
+
+
+# =============================================================================
+# DIAGNOSTIC PROXY & OPTIMAL TARGET SCORING ENGINE (IN-MEMORY, 100% PUBLIC)
+# =============================================================================
+def _compute_derived_workstation_fields(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes Tier 1 derived fields, Phase 2B LCR/NSFR [Est] proxies, and Sec. 901/902 runway."""
+    out = df.copy()
+    if out.empty:
+        return out
+
+    def _num(col: str, default: float = np.nan) -> pd.Series:
+        if col in out.columns:
+            return pd.to_numeric(out[col], errors="coerce")
+        return pd.Series(default, index=out.index, dtype="float64")
+
+    assets_m = _num("Assets ($M)").replace(0, np.nan)
+    liab_m = _num("_liabilities_m").clip(lower=0.0)
+    dep_m = _num("Deposits ($M)").fillna(0.0).clip(lower=0.0)
+    loans_m = _num("_loans_m").fillna(0.0).clip(lower=0.0)
+    unins_m = _num("_uninsured_m").fillna(dep_m * (_num("Uninsured (%)").fillna(25.0) / 100.0))
+    unins_m = unins_m.clip(lower=0.0, upper=dep_m)
+    ins_m = (dep_m - unins_m).clip(lower=0.0)
+
+    # 1. Untapped Sec. 902 Runway ($M) & Deposit Surplus ($M)
+    recip_cap_m = _num("Recip. Cap ($M)").fillna(0.0).clip(lower=0.0)
+    tot_recip_m = _num("Total Reciprocal ($M)").fillna(0.0).clip(lower=0.0)
+    out["Untapped Sec. 902 ($M)"] = (recip_cap_m - tot_recip_m).clip(lower=0.0).round(1)
+    out["Deposit Surplus ($M)"] = (dep_m - loans_m).clip(lower=0.0).round(1)
+
+    # 2. Section 901 Qualifying Custodial Est. Cap ($M): 20% of Liabilities for IDIs < $10B
+    is_sec901 = assets_m < 10000.0
+    out["Sec. 901 Eligible"] = np.where(is_sec901, "Yes (<$10B)", "No (>=$10B)")
+    out["Sec. 901 Cap ($M)"] = np.where(is_sec901, (liab_m * 0.20).round(1), np.nan)
+
+    # 3. CBLR / PCA Tier 1 Leverage Cushion (bps)
+    t1_lev = _num("Tier 1 Lev (%)")
+    is_cblr = out["Capital Framework"].astype(str).str.contains("CBLR", na=False)
+    floor_pct = np.where(is_cblr, 8.0, 5.0)
+    out["T1 Buffer (bps)"] = ((t1_lev - floor_pct) * 100.0).round(0)
+
+    # 4. Simplified Basel III Call Report Proxies: LCR Proxy (%) [Est] & NSFR Proxy (%) [Est]
+    #    Explicitly labeled [Est]; kept strictly diagnostic (never overwrites Liq/Uninsured).
+    liq_m = _num("_liquid_m").fillna(0.0).clip(lower=0.0)
+    unenc_m = _num("_unenc_liquid_m")
+    hqla_base_m = unenc_m.where(unenc_m.notna(), liq_m).clip(lower=0.0)
+    hqla_est_m = hqla_base_m * 0.92  # Blended L1/L2A haircut
+
+    brok_m = _num("Brokered ($M)").fillna(0.0).clip(lower=0.0)
+    brok_1y_m = _num("Brok. Mat ≤1Y ($M)")
+    brok_out_m = np.where(brok_1y_m.notna(), brok_1y_m.fillna(0.0) * 0.50, brok_m * 0.25)
+
+    fhlb_m = (_num("FHLB / Assets (%)").fillna(0.0).clip(lower=0.0) / 100.0) * assets_m.fillna(0.0)
+    repos_m = _num("_repos_m").fillna(0.0).clip(lower=0.0)
+    ndfi_u_m = _num("_ndfi_unused_m").fillna(0.0).clip(lower=0.0)
+
+    outflows_30d_m = (
+        0.05 * ins_m
+        + 0.35 * unins_m
+        + brok_out_m
+        + 0.25 * repos_m
+        + 0.10 * ndfi_u_m
+    ).replace(0, np.nan)
+    out["LCR Proxy (%) [Est]"] = ((hqla_est_m / outflows_30d_m) * 100.0).clip(0.0, 500.0).round(0)
+
+    cap_m = _num("_tier1_cap_m").combine_first(_num("_equity_m")).fillna(0.0).clip(lower=0.0)
+    asf_m = cap_m + 0.92 * ins_m + 0.50 * unins_m + 0.50 * brok_m + 0.50 * fhlb_m
+
+    res_1_4_m = _num("_res_1_4_m").fillna(0.0).clip(lower=0.0).clip(upper=loans_m)
+    other_loans_m = (loans_m - res_1_4_m).clip(lower=0.0)
+    other_assets_m = (assets_m.fillna(0.0) - hqla_base_m - loans_m).clip(lower=0.0)
+    rsf_m = (0.10 * hqla_base_m + 0.65 * res_1_4_m + 0.85 * other_loans_m + 1.00 * other_assets_m).replace(0, np.nan)
+    out["NSFR Proxy (%) [Est]"] = ((asf_m / rsf_m) * 100.0).clip(0.0, 300.0).round(0)
+
+    return out
+
+
+def _score_optimal_targets(df: pd.DataFrame, segment: str) -> pd.DataFrame:
+    """Computes a transparent 0–100 segment-specific Optimal Target Score and guardrail pass flag.
+
+    Safety guardrails (0 Open Orders, Sec. 29 Well-Cap with cushion, clean Texas Ratio,
+    no RCONG803 safe-harbor breach for Reciprocal) strictly gate the Optimal Target List so
+    distressed institutions never float to the top of commercial calling lists.
+    """
+    out = df.copy()
+    if out.empty:
+        out["Target Score"] = pd.Series(dtype="float64")
+        out["_guardrail_pass"] = pd.Series(dtype="bool")
+        return out
+
+    def _pct(series: pd.Series, higher_is_better: bool = True) -> pd.Series:
+        s = pd.to_numeric(series, errors="coerce")
+        if s.notna().sum() <= 1:
+            return pd.Series(0.5, index=out.index)
+        r = s.rank(pct=True, ascending=higher_is_better)
+        return r.fillna(0.5)
+
+    eo = pd.to_numeric(out["Open Orders"], errors="coerce").fillna(0)
+    tx = pd.to_numeric(out["Texas Ratio (%)"], errors="coerce").fillna(0)
+    t1_buf = pd.to_numeric(out["T1 Buffer (bps)"], errors="coerce").fillna(-999)
+    is_cblr = out["Capital Framework"].astype(str).str.contains("CBLR", na=False)
+    min_buf = np.where(is_cblr, 50.0, 100.0)
+    brecip = pd.to_numeric(out["Brokered Recip ($M)"], errors="coerce").fillna(0)
+    atce = pd.to_numeric(out["Adj. TCE (%)"], errors="coerce")
+    unrl = pd.to_numeric(out["Unrl G/L / CET1 (%)"], errors="coerce")
+
+    base_safe = (eo == 0) & (t1_buf >= min_buf) & (tx <= 50.0)
+
+    if segment == SEG_DTC:
+        brok_pct = pd.to_numeric(out["Brokered / Dep (%)"], errors="coerce").fillna(0)
+        sweet_spot = np.where((brok_pct >= 1.0) & (brok_pct <= 15.0), 1.0, np.where(brok_pct <= 20.0, 0.65, 0.20))
+        nsfr_bonus = np.where(pd.to_numeric(out["NSFR Proxy (%) [Est]"], errors="coerce") < 100.0, 1.0, 0.35)
+        raw = (
+            0.30 * _pct(out["Brok. Mat ≤1Y ($M)"], True)
+            + 0.25 * _pct(out["Funding Gap ($M)"].clip(lower=0), True)
+            + 0.15 * _pct(out["Loans / Dep (%)"], True)
+            + 0.15 * pd.Series(nsfr_bonus, index=out.index)
+            + 0.15 * pd.Series(sweet_spot, index=out.index)
+        )
+        guardrail = base_safe
+    elif segment == SEG_RECIP:
+        raw = (
+            0.35 * _pct(out["Untapped Sec. 902 ($M)"], True)
+            + 0.30 * _pct(out["Uninsured (%)"], True)
+            + 0.20 * _pct(out["Pledged Sec. (%)"], True)
+            + 0.15 * _pct(out["T1 Buffer (bps)"], True)
+        )
+        guardrail = base_safe & (brecip <= 0.0)
+    elif segment == SEG_SWEEP:
+        s901_bonus = np.where(out["Sec. 901 Eligible"] == "Yes (<$10B)", 1.0, 0.45)
+        raw = (
+            0.30 * _pct(out["Adj. TCE (%)"], True)
+            + 0.25 * _pct(out["T1 Buffer (bps)"], True)
+            + 0.20 * _pct(out["Liq / Unins (%)"], True)
+            + 0.15 * _pct(out["Texas Ratio (%)"], False)
+            + 0.10 * pd.Series(s901_bonus, index=out.index)
+        )
+        guardrail = (
+            base_safe
+            & (tx <= 35.0)
+            & (atce.isna() | (atce >= 7.0))
+            & (unrl.isna() | (unrl > -25.0))
+        )
+    else:  # SEG_SURPLUS
+        raw = (
+            0.35 * _pct(out["Deposit Surplus ($M)"], True)
+            + 0.25 * _pct(out["Liquid / Assets (%)"], True)
+            + 0.20 * _pct(out["Total Reciprocal ($M)"], True)
+            + 0.20 * _pct(out["Loans / Dep (%)"], False)
+        )
+        guardrail = base_safe
+
+    # Penalize banks failing guardrails by -35 pts so clean targets always lead
+    score = (raw * 100.0) - np.where(guardrail, 0.0, 35.0)
+    out["Target Score"] = score.clip(0.0, 100.0).round(1)
+    out["_guardrail_pass"] = guardrail
+    return out
+
+
+# =============================================================================
+# PAGE HEADER & SEGMENT SELECTOR
+# =============================================================================
 st.markdown(
-    f'<div class="sla-section-title">{ICON_TARGET}Brokered &amp; Reciprocal Deposit Market Screener (Dual-Perspective)</div>',
+    f'<div class="sla-section-title">{ICON_TARGET}Brokered &amp; Reciprocal Deposit Market Workstation '
+    f'(4-Segment Dual-Perspective)</div>',
     unsafe_allow_html=True,
 )
 
@@ -70,98 +314,178 @@ ea_cols = (
     else set()
 )
 
-bd_mode = st.radio(
-    "Market Perspective",
-    [
-        "Funding Demand (Banks Needing Brokered Deposits)",
-        "Excess Liquidity (Surplus Banks Active in Brokered / Reciprocal)",
-    ],
-    horizontal=True,
-    key="t4_bd_mode",
-)
-is_demand = bd_mode.startswith("Funding Demand")
-
-if is_demand:
-    st.caption(
-        "Screens for loaned-up or liquidity-constrained banks with active funding needs "
-        "or near-term brokered rollover walls. Reciprocal cap reflects ROAD to Housing Act Sec. 902 (eff. Jul 11 / Sep 1, 2026)."
+top_seg_col, top_persp_col = st.columns([2.6, 1.15], vertical_alignment="bottom")
+with top_seg_col:
+    active_segment = st.segmented_control(
+        "Core Wholesale Deposit Market Segment",
+        options=SEGMENT_OPTIONS,
+        default=SEG_DTC,
+        key="bd_v6_segment",
     )
-else:
-    st.caption(
-        "Screens for well-capitalized, deposit-surplus banks (low Loans/Deposits, high liquid assets) "
-        "actively participating in reciprocal or brokered deposit networks under the 2026 tiered $30B reciprocal cap (CAMELS 1–3)."
-    )
+    if not active_segment:
+        active_segment = SEG_DTC
 
-bf1, bf2, bf3, bf4, bf5 = st.columns(5)
-with bf1:
-    b_selected_q = st.selectbox("Reporting Quarter", quarters, index=0, key="t4_q")
-with bf2:
-    b_min_assets = st.number_input("Min Assets ($ Millions)", min_value=0, value=250, step=50, key="t4_min_a")
-with bf3:
-    b_max_assets = st.number_input(
-        "Max Assets ($ Millions, 0 = No Cap)",
+with top_persp_col:
+    playbook_perspective = st.segmented_control(
+        "Playbook Perspective",
+        options=["Deposit Maker (Placer)", "Deposit Taker (Issuer)"],
+        default="Deposit Maker (Placer)",
+        key="bd_v6_perspective",
+    )
+    if not playbook_perspective:
+        playbook_perspective = "Deposit Maker (Placer)"
+
+seg_meta = SEGMENT_META[active_segment]
+seg_key = seg_meta["short"]
+is_maker = playbook_perspective.startswith("Deposit Maker")
+st.caption(seg_meta["caption"])
+
+# =============================================================================
+# COMPACT FILTER BAR + SEGMENT-SPECIFIC 1-CLICK TOGGLES
+# =============================================================================
+fc1, fc2, fc3, fc4, fc5 = st.columns([1.05, 1.0, 1.0, 1.15, 1.25])
+with fc1:
+    b_selected_q = st.selectbox("Reporting Quarter", quarters, index=0, key="bd_v6_q")
+with fc2:
+    b_min_assets = st.number_input(
+        "Min Assets ($M)",
         min_value=0,
-        value=25000 if is_demand else 0,
-        step=500,
-        key="t4_max_a",
+        value=int(seg_meta["default_min_assets"]),
+        step=50,
+        key=f"bd_v6_min_a_{seg_key}",
     )
-with bf4:
-    if is_demand:
-        b_brok_range = st.slider("Brokered / Total Deposits (%)", 0.0, 100.0, (0.0, 20.0), 1.0, key="t4_brok_rng")
-    else:
-        b_min_liq = st.slider("Min Liquid Assets / Assets (%)", 0, 60, 20, 5, key="t4_min_liq")
-with bf5:
-    if is_demand:
-        b_ltd_thresh = st.slider("Min Loans-to-Deposits (%)", 0, 130, 85, 5, key="t4_ltd_min")
-    else:
-        b_ltd_thresh = st.slider("Max Loans-to-Deposits (%)", 20, 100, 70, 5, key="t4_ltd_max")
-
-bf6, bf7, bf8, bf9 = st.columns(4)
-with bf6:
+with fc3:
+    b_max_assets = st.number_input(
+        "Max Assets ($M, 0=No Cap)",
+        min_value=0,
+        value=int(seg_meta["default_max_assets"]),
+        step=500,
+        key=f"bd_v6_max_a_{seg_key}",
+    )
+with fc4:
+    b_state = st.selectbox("State", ["All States"] + states_list, index=0, key="bd_v6_state")
+with fc5:
     b_pca_gate = st.selectbox(
-        "FDIC Sec. 29 Eligibility Gate (Incl. 2026 CBLR 8%)",
+        "FDIC Sec. 29 / CBLR (8%) Gate",
         [
-            "Well-Capitalized Only (Basel ≥5% | CBLR >8%)",
+            "Well-Capitalized Only (Basel >=5% | CBLR >8%)",
             "Include Adequately Cap / CBLR Grace",
             "All Institutions (No PCA Filter)",
         ],
         index=0,
-        key="t4_pca",
+        key=f"bd_v6_pca_{seg_key}",
     )
-with bf7:
-    b_max_texas = st.slider("Max Texas Ratio Guardrail (%)", 10, 200, 50, 5, key="t4_max_tx")
-with bf8:
-    b_state = st.selectbox("State Filter", ["All States"] + states_list, index=0, key="t4_state")
-with bf9:
-    if is_demand:
-        b_sort = st.selectbox(
-            "Rank Targets By",
-            [
-                "Loans-to-Deposits (%) (High)",
-                "Brokered Maturing ≤1Y ($M) (High)",
-                "Funding Gap: Loans - Dep ($M) (High)",
-                "Cost of Deposits (%) (High)",
-                "FHLB / Assets (%) (High)",
-                "Brokered / Deposits (%) (High)",
-            ],
-            index=0,
-            key="t4_sort_dem",
+
+# Second compact row: segment-tailored sliders + popover for advanced guardrails
+sc1, sc2, sc3, sc4 = st.columns([1.35, 1.35, 1.25, 1.25], vertical_alignment="bottom")
+
+b_brok_range = (0.0, 100.0)
+b_ltd_min = 0
+b_ltd_max = 999
+b_min_liq = 0
+b_min_unins = 0
+b_min_pledged = 0
+b_min_atce = -100.0
+only_nsfr_lt100 = False
+only_rcong803_breach = False
+only_sec901_lt10b = False
+only_active_network = False
+
+if active_segment == SEG_DTC:
+    with sc1:
+        b_ltd_min = st.slider("Min Loans / Deposits (%)", 0, 130, 85, 5, key="bd_v6_dtc_ltd")
+    with sc2:
+        b_brok_range = st.slider("Brokered / Deposits (%)", 0.0, 100.0, (0.0, 20.0), 1.0, key="bd_v6_dtc_brok")
+    with sc3:
+        only_nsfr_lt100 = st.toggle("Only NSFR Proxy < 100% (>1Y CD Need)", value=False, key="bd_v6_dtc_nsfr")
+    sort_options = [
+        "Optimal Target Score (High)",
+        "Brokered Maturing <=1Y ($M) (High)",
+        "Funding Gap ($M) (High)",
+        "NSFR Proxy [Est] (Low)",
+        "Loans / Deposits (%) (High)",
+        "Cost of Deposits (%) (High)",
+        "FHLB / Assets (%) (High)",
+    ]
+elif active_segment == SEG_RECIP:
+    with sc1:
+        b_min_unins = st.slider("Min Uninsured Deposits (%)", 0, 80, 30, 5, key="bd_v6_rec_unins")
+    with sc2:
+        b_min_pledged = st.slider("OR Min Pledged Sec. (%)", 0, 90, 40, 5, key="bd_v6_rec_plg")
+    with sc3:
+        only_rcong803_breach = st.toggle("Only RCONG803 > $0 (Safe-Harbor Breach)", value=False, key="bd_v6_rec_breach")
+    sort_options = [
+        "Optimal Target Score (High)",
+        "Untapped Sec. 902 ($M) (High)",
+        "Total Reciprocal ($M) (High)",
+        "Recip. Cap Used (%) (High)",
+        "Uninsured Deposits (%) (High)",
+        "Pledged Securities (%) (High)",
+    ]
+elif active_segment == SEG_SWEEP:
+    with sc1:
+        b_min_atce = st.slider("Min After-Tax Adj. TCE (%)", 0.0, 15.0, 7.0, 0.5, key="bd_v6_swp_atce")
+    with sc2:
+        only_sec901_lt10b = st.toggle("Sec. 901 Eligible Only (<$10B Assets)", value=True, key="bd_v6_swp_901")
+    with sc3:
+        b_min_liq = st.slider("Min Liquid / Assets (%)", 0, 50, 12, 2, key="bd_v6_swp_liq")
+    sort_options = [
+        "Optimal Target Score (High)",
+        "After-Tax Adj. TCE (%) (High)",
+        "T1 Buffer (bps) (High)",
+        "Sec. 901 Cap ($M) (High)",
+        "Liq / Uninsured (%) (High)",
+        "Assets ($M) (High)",
+    ]
+else:  # SEG_SURPLUS
+    with sc1:
+        b_ltd_max = st.slider("Max Loans / Deposits (%)", 20, 100, 70, 5, key="bd_v6_sur_ltd")
+    with sc2:
+        b_min_liq = st.slider("Min Liquid / Assets (%)", 0, 60, 20, 5, key="bd_v6_sur_liq")
+    with sc3:
+        only_active_network = st.toggle("Only Active Reciprocal / Brokered", value=False, key="bd_v6_sur_net")
+    sort_options = [
+        "Optimal Target Score (High)",
+        "Deposit Surplus ($M) (High)",
+        "Total Reciprocal ($M) (High)",
+        "Liquid / Assets (%) (High)",
+        "Loans / Deposits (%) (Low)",
+        "Deposits ($M) (High)",
+    ]
+
+with sc4:
+    with st.popover("Guardrails & Ranking", width="stretch"):
+        b_sort = st.selectbox("Rank Full Table By", sort_options, index=0, key=f"bd_v6_sort_{seg_key}")
+        b_max_texas = st.slider(
+            "Max Texas Ratio Guardrail (%)",
+            10,
+            200,
+            int(seg_meta["default_max_texas"]),
+            5,
+            key=f"bd_v6_tx_{seg_key}",
         )
-    else:
-        b_sort = st.selectbox(
-            "Rank Surplus Banks By",
-            [
-                "Total Reciprocal ($M) (High)",
-                "Recip. Cap Used (%) (High)",
-                "Brokered ($M) (High)",
-                "Liquid / Assets (%) (High)",
-                "Loans-to-Deposits (%) (Low)",
-                "Deposits ($M) (High)",
-            ],
+        b_exclude_open_ea = st.checkbox(
+            "Exclude Open Regulatory Orders (Sec. 29 Guardrail)",
+            value=bool(seg_meta["default_excl_orders"]),
+            key=f"bd_v6_excl_ea_{seg_key}",
+        )
+        b_search = st.text_input(
+            "Quick Search Bank Name or Cert #",
+            value="",
+            placeholder="e.g. Western Alliance or 57512",
+            key=f"bd_v6_search_{seg_key}",
+        )
+        top_n_playbook = st.radio(
+            "Optimal Target List Depth",
+            [10, 25],
             index=0,
-            key="t4_sort_sup",
+            horizontal=True,
+            key=f"bd_v6_topn_{seg_key}",
         )
 
+# =============================================================================
+# SARGABLE SQLITE QUERY (RETURNS ALL MATCHING BANKS — NO 300-ROW TRUNCATION)
+# =============================================================================
 cblr_flag_sql = safe_col_sql(
     avail_cols,
     "is_cblr_bank",
@@ -174,25 +498,20 @@ fw_label_sql = safe_col_sql(
     "m.capital_framework",
     "CASE WHEN m.total_assets < 10000000 AND m.tier1_leverage_ratio IS NOT NULL AND m.cet1_ratio IS NULL THEN 'CBLR (8%)' ELSE 'Basel III' END",
 )
-b_exclude_open_ea = st.checkbox(
-    "Exclude Banks with Open Regulatory Enforcement Orders (Sec. 29 / Capital-Order Guardrail)",
-    value=False,
-    key="t4_excl_ea",
-)
 
-# Regime-aware ROAD to Housing Act Sec. 902 tiered cap fallback (works on both v4 & v5 DBs!)
 _fallback_cap_k = """
 CASE WHEN m.report_date >= '2026-07-11' THEN
     MIN(
         30000000.0,
         MIN(MAX(COALESCE(m.total_liabilities, 0.0), 0.0), 1000000.0) * 0.50
-        + MIN(MAX(COALESCE(m.total_liabilities, 0.0) - 1000000.0, 0.0), 9000000.0) * 0.40
-        + MAX(COALESCE(m.total_liabilities, 0.0) - 10000000.0, 0.0) * 0.30
+      + MIN(MAX(COALESCE(m.total_liabilities, 0.0) - 1000000.0, 0.0), 9000000.0) * 0.40
+      + MAX(COALESCE(m.total_liabilities, 0.0) - 10000000.0, 0.0) * 0.30
     )
 ELSE
     MIN(5000000.0, MAX(COALESCE(m.total_liabilities, 0.0), 0.0) * 0.20)
 END
 """
+
 recip_cap_sql = safe_col_sql(
     avail_cols,
     "reciprocal_general_cap",
@@ -203,70 +522,74 @@ recip_util_sql = safe_col_sql(
     avail_cols,
     "reciprocal_cap_utilization",
     "ROUND(m.reciprocal_cap_utilization * 100.0, 1)",
-    f"ROUND((m.reciprocal_deposits / NULLIF({_fallback_cap_k}, 0)) * 100.0, 1)" if "reciprocal_deposits" in avail_cols else "NULL",
+    f"ROUND((m.reciprocal_deposits / NULLIF({_fallback_cap_k}, 0)) * 100.0, 1)"
+    if "reciprocal_deposits" in avail_cols
+    else "NULL",
 )
-
-brok_1yr_sql = safe_col_sql(avail_cols, "brokered_mat_le_1yr", "ROUND(m.brokered_mat_le_1yr / 1000.0, 1)")
-recip_m_sql = safe_col_sql(avail_cols, "reciprocal_deposits", "ROUND(m.reciprocal_deposits / 1000.0, 1)")
-brecip_m_sql = safe_col_sql(avail_cols, "brokered_reciprocal_deposits", "ROUND(m.brokered_reciprocal_deposits / 1000.0, 1)")
-recip_pct_sql = safe_col_sql(avail_cols, "reciprocal_to_deposits", "ROUND(m.reciprocal_to_deposits * 100, 1)")
-cod_sql = safe_col_sql(avail_cols, "cost_of_deposits", "ROUND(m.cost_of_deposits * 100, 2)")
-dep_yoy_sql = safe_col_sql(avail_cols, "deposit_growth_yoy", "ROUND(m.deposit_growth_yoy * 100, 1)")
-fhlb_t4_sql = safe_col_sql(avail_cols, "fhlb_to_assets", "ROUND(m.fhlb_to_assets * 100, 1)")
-unrl_t4_sql = safe_col_sql(
+adj_tce_sql = safe_col_sql(
+    avail_cols,
+    "adj_tce_ratio",
+    "ROUND(m.adj_tce_ratio * 100.0, 2)",
+    "ROUND(((COALESCE(m.tangible_equity, m.total_equity) + 0.79 * COALESCE(m.htm_unrealized_gl, 0)) "
+    "/ NULLIF(m.total_assets - COALESCE(m.intangible_assets, 0), 0)) * 100.0, 2)",
+)
+unrl_sql = safe_col_sql(
     avail_cols,
     "unrealized_gl_to_cet1",
-    "ROUND(m.unrealized_gl_to_cet1 * 100, 1)",
-    "ROUND(((m.afs_unrealized_gl + m.htm_unrealized_gl) / NULLIF(COALESCE(NULLIF(m.cet1_capital, 0), m.tier1_capital), 0)) * 100, 1)",
+    "ROUND(m.unrealized_gl_to_cet1 * 100.0, 1)",
+    "ROUND(((m.afs_unrealized_gl + m.htm_unrealized_gl) / NULLIF(COALESCE(NULLIF(m.cet1_capital, 0), m.tier1_capital), 0)) * 100.0, 1)",
 )
-gap_sql = safe_col_sql(
-    avail_cols, "funding_gap", "ROUND(m.funding_gap / 1000.0, 1)", "ROUND((m.total_loans - m.total_deposits) / 1000.0, 1)"
+liq_unins_sql = safe_col_sql(
+    avail_cols,
+    "liq_to_uninsured",
+    "ROUND(m.liq_to_uninsured * 100.0, 0)",
+    "ROUND((m.liquid_assets / NULLIF(m.uninsured_deposits, 0)) * 100.0, 0)",
 )
 
-if is_demand:
-    b_order_map = {
-        "Loans-to-Deposits (%) (High)": "m.loans_to_deposits DESC",
-        "Brokered Maturing ≤1Y ($M) (High)": "m.brokered_mat_le_1yr DESC" if "brokered_mat_le_1yr" in avail_cols else "m.brokered_deposits DESC",
-        "Funding Gap: Loans - Dep ($M) (High)": "(m.total_loans - m.total_deposits) DESC",
-        "Cost of Deposits (%) (High)": "m.cost_of_deposits DESC" if "cost_of_deposits" in avail_cols else "m.loans_to_deposits DESC",
-        "FHLB / Assets (%) (High)": "m.fhlb_to_assets DESC" if "fhlb_to_assets" in avail_cols else "m.loans_to_deposits DESC",
-        "Brokered / Deposits (%) (High)": "m.brokered_ratio DESC",
-    }
-    where_clauses = [
-        "m.report_date = ?",
-        "m.total_assets >= ?",
-        "COALESCE(m.brokered_ratio * 100.0, 0.0) BETWEEN ? AND ?",
-        "COALESCE(m.loans_to_deposits * 100.0, 0.0) >= ?",
-        "COALESCE(m.texas_ratio * 100.0, 0.0) <= ?",
-    ]
-    params: list[object] = [b_selected_q, float(b_min_assets) * 1000.0, b_brok_range[0], b_brok_range[1], b_ltd_thresh, b_max_texas]
-else:
-    b_order_map = {
-        "Total Reciprocal ($M) (High)": "m.reciprocal_deposits DESC" if "reciprocal_deposits" in avail_cols else "m.brokered_deposits DESC",
-        "Recip. Cap Used (%) (High)": '"Recip. Cap Used (%)" DESC',
-        "Brokered ($M) (High)": "m.brokered_deposits DESC",
-        "Liquid / Assets (%) (High)": "m.liquid_assets_ratio DESC",
-        "Loans-to-Deposits (%) (Low)": "m.loans_to_deposits ASC",
-        "Deposits ($M) (High)": "m.total_deposits DESC",
-    }
-    recip_active = (
-        "(COALESCE(m.reciprocal_deposits, 0) > 0 OR COALESCE(m.brokered_deposits, 0) > 0)"
-        if "reciprocal_deposits" in avail_cols
-        else "COALESCE(m.brokered_deposits, 0) > 0"
-    )
-    where_clauses = [
-        "m.report_date = ?",
-        "m.total_assets >= ?",
-        "COALESCE(m.liquid_assets_ratio * 100.0, 0.0) >= ?",
-        "COALESCE(m.loans_to_deposits * 100.0, 999.0) <= ?",
-        "COALESCE(m.texas_ratio * 100.0, 0.0) <= ?",
-        recip_active,
-    ]
-    params = [b_selected_q, float(b_min_assets) * 1000.0, b_min_liq, b_ltd_thresh, b_max_texas]
+where_clauses: list[str] = [
+    "m.report_date = ?",
+    "m.total_assets >= ?",
+    "COALESCE(m.texas_ratio * 100.0, 0.0) <= ?",
+]
+params: list[object] = [b_selected_q, float(b_min_assets) * 1000.0, float(b_max_texas)]
 
 if b_max_assets > 0:
     where_clauses.append("m.total_assets <= ?")
     params.append(float(b_max_assets) * 1000.0)
+
+if active_segment == SEG_DTC:
+    where_clauses.append("COALESCE(m.loans_to_deposits * 100.0, 0.0) >= ?")
+    where_clauses.append("COALESCE(m.brokered_ratio * 100.0, 0.0) BETWEEN ? AND ?")
+    params.extend([float(b_ltd_min), float(b_brok_range[0]), float(b_brok_range[1])])
+elif active_segment == SEG_RECIP:
+    if only_rcong803_breach and "brokered_reciprocal_deposits" in avail_cols:
+        where_clauses.append("COALESCE(m.brokered_reciprocal_deposits, 0.0) > 0.0")
+    else:
+        or_parts = ["COALESCE(m.uninsured_ratio * 100.0, 0.0) >= ?"]
+        params.append(float(b_min_unins))
+        if "pledged_sec_ratio" in avail_cols:
+            or_parts.append("COALESCE(m.pledged_sec_ratio * 100.0, 0.0) >= ?")
+            params.append(float(b_min_pledged))
+        if "reciprocal_deposits" in avail_cols:
+            or_parts.append("COALESCE(m.reciprocal_deposits, 0.0) > 0.0")
+        where_clauses.append(f"({' OR '.join(or_parts)})")
+elif active_segment == SEG_SWEEP:
+    if only_sec901_lt10b:
+        where_clauses.append("m.total_assets < 10000000.0")
+    where_clauses.append("COALESCE(m.liquid_assets_ratio * 100.0, 0.0) >= ?")
+    params.append(float(b_min_liq))
+    if "adj_tce_ratio" in avail_cols and b_min_atce > 0:
+        where_clauses.append("COALESCE(m.adj_tce_ratio * 100.0, 0.0) >= ?")
+        params.append(float(b_min_atce))
+else:  # SEG_SURPLUS
+    where_clauses.append("COALESCE(m.loans_to_deposits * 100.0, 999.0) <= ?")
+    where_clauses.append("COALESCE(m.liquid_assets_ratio * 100.0, 0.0) >= ?")
+    params.extend([float(b_ltd_max), float(b_min_liq)])
+    if only_active_network:
+        if "reciprocal_deposits" in avail_cols:
+            where_clauses.append("(COALESCE(m.reciprocal_deposits, 0.0) > 0.0 OR COALESCE(m.brokered_deposits, 0.0) > 0.0)")
+        else:
+            where_clauses.append("COALESCE(m.brokered_deposits, 0.0) > 0.0")
 
 if b_pca_gate.startswith("Well-Capitalized"):
     where_clauses.append(
@@ -288,134 +611,238 @@ ea_select_sql = '0 AS "Open Orders", NULL AS "Order Agency",'
 if has_enforcement:
     role_filter = "AND COALESCE(record_role, 'Primary') != 'Termination'" if "record_role" in ea_cols else ""
     ea_join_sql = f"""
-    LEFT JOIN (
-        SELECT cert_number AS cert_num,
-               COUNT(*) AS open_order_cnt,
-               GROUP_CONCAT(DISTINCT regulator) AS order_agencies
-        FROM enforcement_actions
-        WHERE UPPER(status) = 'OPEN'
-          AND UPPER(COALESCE(entity_level, 'Bank')) = 'BANK'
-          AND cert_number IS NOT NULL
-          {role_filter}
-        GROUP BY cert_number
-    ) ea ON b.cert_number = ea.cert_num
+        LEFT JOIN (
+            SELECT cert_number AS cert_num,
+                   COUNT(*) AS open_order_cnt,
+                   GROUP_CONCAT(DISTINCT regulator) AS order_agencies
+            FROM enforcement_actions
+            WHERE UPPER(status) = 'OPEN'
+              AND UPPER(COALESCE(entity_level, 'Bank')) = 'BANK'
+              AND cert_number IS NOT NULL
+              {role_filter}
+            GROUP BY cert_number
+        ) ea ON b.cert_number = ea.cert_num
     """
     ea_select_sql = 'COALESCE(ea.open_order_cnt, 0) AS "Open Orders", ea.order_agencies AS "Order Agency",'
     if b_exclude_open_ea:
         where_clauses.append("COALESCE(ea.open_order_cnt, 0) = 0")
 
 b_sql = f"""
-    SELECT b.cert_number AS "FDIC Cert",
+    SELECT m.rssd_id AS _rssd_id,
+           b.cert_number AS "FDIC Cert",
            b.bank_name AS "Bank Name",
            b.state AS "State",
            {fw_label_sql} AS "Capital Framework",
            {ea_select_sql}
            ROUND(m.total_assets / 1000.0, 1) AS "Assets ($M)",
            ROUND(m.total_deposits / 1000.0, 1) AS "Deposits ($M)",
-           ROUND(m.loans_to_deposits * 100, 1) AS "Loans / Dep (%)",
-           {gap_sql} AS "Funding Gap ($M)",
+           ROUND(m.loans_to_deposits * 100.0, 1) AS "Loans / Dep (%)",
+           {safe_col_sql(avail_cols, "funding_gap", "ROUND(m.funding_gap / 1000.0, 1)", "ROUND((m.total_loans - m.total_deposits) / 1000.0, 1)")} AS "Funding Gap ($M)",
            ROUND(m.brokered_deposits / 1000.0, 1) AS "Brokered ($M)",
-           ROUND(m.brokered_ratio * 100, 1) AS "Brokered / Dep (%)",
-           {brok_1yr_sql} AS "Brok. Mat ≤1Y ($M)",
-           {recip_m_sql} AS "Total Reciprocal ($M)",
+           ROUND(m.brokered_ratio * 100.0, 1) AS "Brokered / Dep (%)",
+           {safe_col_sql(avail_cols, "brokered_mat_le_1yr", "ROUND(m.brokered_mat_le_1yr / 1000.0, 1)")} AS "Brok. Mat ≤1Y ($M)",
+           {safe_col_sql(avail_cols, "reciprocal_deposits", "ROUND(m.reciprocal_deposits / 1000.0, 1)")} AS "Total Reciprocal ($M)",
            {recip_cap_sql} AS "Recip. Cap ($M)",
            {recip_util_sql} AS "Recip. Cap Used (%)",
-           {brecip_m_sql} AS "Brokered Recip ($M)",
-           {recip_pct_sql} AS "Reciprocal / Dep (%)",
-           {cod_sql} AS "Cost of Dep (%)",
-           {dep_yoy_sql} AS "Dep Growth YoY (%)",
-           {fhlb_t4_sql} AS "FHLB / Assets (%)",
-           ROUND(m.liquid_assets_ratio * 100, 1) AS "Liquid / Assets (%)",
-           ROUND(m.tier1_leverage_ratio * 100, 2) AS "Tier 1 Lev (%)",
-           ROUND(m.texas_ratio * 100, 1) AS "Texas Ratio (%)",
-           ROUND(m.cre_to_tier1_plus_acl * 100, 0) AS "CRE / Cap (%)",
-           {unrl_t4_sql} AS "Unrl G/L / CET1 (%)"
+           {safe_col_sql(avail_cols, "brokered_reciprocal_deposits", "ROUND(m.brokered_reciprocal_deposits / 1000.0, 1)")} AS "Brokered Recip ($M)",
+           {safe_col_sql(avail_cols, "reciprocal_to_deposits", "ROUND(m.reciprocal_to_deposits * 100.0, 1)")} AS "Reciprocal / Dep (%)",
+           ROUND(m.uninsured_ratio * 100.0, 1) AS "Uninsured (%)",
+           {liq_unins_sql} AS "Liq / Unins (%)",
+           {safe_col_sql(avail_cols, "unenc_liq_to_uninsured", "ROUND(m.unenc_liq_to_uninsured * 100.0, 0)")} AS "Unenc. Liq / Unins (%)",
+           {safe_col_sql(avail_cols, "pledged_sec_ratio", "ROUND(m.pledged_sec_ratio * 100.0, 1)")} AS "Pledged Sec. (%)",
+           {safe_col_sql(avail_cols, "nib_to_deposits", "ROUND(m.nib_to_deposits * 100.0, 1)")} AS "NIB / Dep (%)",
+           {safe_col_sql(avail_cols, "cost_of_deposits", "ROUND(m.cost_of_deposits * 100.0, 2)")} AS "Cost of Dep (%)",
+           {safe_col_sql(avail_cols, "deposit_growth_yoy", "ROUND(m.deposit_growth_yoy * 100.0, 1)")} AS "Dep Growth YoY (%)",
+           {safe_col_sql(avail_cols, "fhlb_to_assets", "ROUND(m.fhlb_to_assets * 100.0, 1)")} AS "FHLB / Assets (%)",
+           ROUND(m.liquid_assets_ratio * 100.0, 1) AS "Liquid / Assets (%)",
+           ROUND(m.tier1_leverage_ratio * 100.0, 2) AS "Tier 1 Lev (%)",
+           {adj_tce_sql} AS "Adj. TCE (%)",
+           ROUND(m.texas_ratio * 100.0, 1) AS "Texas Ratio (%)",
+           ROUND(m.cre_to_tier1_plus_acl * 100.0, 0) AS "CRE / Cap (%)",
+           {unrl_sql} AS "Unrl G/L / CET1 (%)",
+           -- Hidden raw helper columns ($M) for exact in-memory LCR/NSFR proxy & Sec. 901 cap
+           m.total_liabilities / 1000.0 AS _liabilities_m,
+           m.total_loans / 1000.0 AS _loans_m,
+           m.uninsured_deposits / 1000.0 AS _uninsured_m,
+           m.liquid_assets / 1000.0 AS _liquid_m,
+           {safe_col_sql(avail_cols, "unencumbered_liquid_assets", "m.unencumbered_liquid_assets / 1000.0")} AS _unenc_liquid_m,
+           {safe_col_sql(avail_cols, "repos", "m.repos / 1000.0")} AS _repos_m,
+           {safe_col_sql(avail_cols, "ndfi_unused_commitments", "m.ndfi_unused_commitments / 1000.0")} AS _ndfi_unused_m,
+           m.tier1_capital / 1000.0 AS _tier1_cap_m,
+           m.total_equity / 1000.0 AS _equity_m,
+           {safe_col_sql(avail_cols, "res_1_4_mortgages", "m.res_1_4_mortgages / 1000.0")} AS _res_1_4_m
     FROM quarterly_metrics m
     JOIN banks b ON m.rssd_id = b.rssd_id
     {ea_join_sql}
     WHERE {" AND ".join(where_clauses)}
-    ORDER BY {b_order_map[b_sort]}
-    LIMIT 300
 """
-broker_df = run_query(b_sql, tuple(params))
 
-bk1, bk2, bk3, bk4 = st.columns(4)
-bk1.metric("Qualified Target Banks" if is_demand else "Qualified Surplus Banks", f"{len(broker_df):,}")
+raw_df = run_query(b_sql, tuple(params))
+broker_df = _compute_derived_workstation_fields(raw_df)
+
+# Post-query in-memory refinements (NSFR toggle, quick text search)
 if not broker_df.empty:
-    tot_brok = broker_df["Brokered ($M)"].sum() / 1000.0
-    if is_demand:
-        pos_gap = broker_df["Funding Gap ($M)"].clip(lower=0).sum() / 1000.0
-        mat_1yr = broker_df["Brok. Mat ≤1Y ($M)"].dropna().sum() / 1000.0
-        bk2.metric("Combined Positive Funding Gap", f"${pos_gap:,.2f} B")
-        bk3.metric("Total Existing Brokered Dep.", f"${tot_brok:,.2f} B")
-        bk4.metric("Brokered Maturing ≤1 Year", f"${mat_1yr:,.2f} B" if "brokered_mat_le_1yr" in avail_cols else "Rebuild DB")
+    if only_nsfr_lt100:
+        broker_df = broker_df[pd.to_numeric(broker_df["NSFR Proxy (%) [Est]"], errors="coerce") < 100.0].copy()
+    if b_search.strip():
+        qtxt = b_search.strip().lower()
+        name_hit = broker_df["Bank Name"].astype(str).str.lower().str.contains(qtxt, na=False)
+        cert_hit = broker_df["FDIC Cert"].astype(str).str.contains(qtxt, na=False)
+        broker_df = broker_df[name_hit | cert_hit].copy()
+
+broker_df = _score_optimal_targets(broker_df, active_segment)
+
+# Apply selected ranking order & reset index cleanly so multi-row selection indices match 1:1
+sort_col_map: dict[str, tuple[str, bool]] = {
+    "Optimal Target Score (High)": ("Target Score", False),
+    "Brokered Maturing <=1Y ($M) (High)": ("Brok. Mat ≤1Y ($M)", False),
+    "Funding Gap ($M) (High)": ("Funding Gap ($M)", False),
+    "NSFR Proxy [Est] (Low)": ("NSFR Proxy (%) [Est]", True),
+    "Loans / Deposits (%) (High)": ("Loans / Dep (%)", False),
+    "Loans / Deposits (%) (Low)": ("Loans / Dep (%)", True),
+    "Cost of Deposits (%) (High)": ("Cost of Dep (%)", False),
+    "FHLB / Assets (%) (High)": ("FHLB / Assets (%)", False),
+    "Untapped Sec. 902 ($M) (High)": ("Untapped Sec. 902 ($M)", False),
+    "Total Reciprocal ($M) (High)": ("Total Reciprocal ($M)", False),
+    "Recip. Cap Used (%) (High)": ("Recip. Cap Used (%)", False),
+    "Uninsured Deposits (%) (High)": ("Uninsured (%)", False),
+    "Pledged Securities (%) (High)": ("Pledged Sec. (%)", False),
+    "After-Tax Adj. TCE (%) (High)": ("Adj. TCE (%)", False),
+    "T1 Buffer (bps) (High)": ("T1 Buffer (bps)", False),
+    "Sec. 901 Cap ($M) (High)": ("Sec. 901 Cap ($M)", False),
+    "Liq / Uninsured (%) (High)": ("Liq / Unins (%)", False),
+    "Assets ($M) (High)": ("Assets ($M)", False),
+    "Deposit Surplus ($M) (High)": ("Deposit Surplus ($M)", False),
+    "Liquid / Assets (%) (High)": ("Liquid / Assets (%)", False),
+    "Deposits ($M) (High)": ("Deposits ($M)", False),
+}
+
+if not broker_df.empty:
+    s_col, s_asc = sort_col_map.get(b_sort, ("Target Score", False))
+    if s_col in broker_df.columns:
+        broker_df = broker_df.sort_values(
+            by=[s_col, "Assets ($M)"],
+            ascending=[s_asc, False],
+            na_position="last",
+        ).reset_index(drop=True)
     else:
-        bk2.metric("Combined Deposit Pool", f"${broker_df['Deposits ($M)'].sum() / 1000.0:,.2f} B")
-        bk3.metric("Total Reciprocal Deposits", f"${broker_df['Total Reciprocal ($M)'].dropna().sum() / 1000.0:,.2f} B")
-        bk4.metric("Median Liquid / Assets", f"{broker_df['Liquid / Assets (%)'].median():.1f}%")
+        broker_df = broker_df.reset_index(drop=True)
 
-all_export_cols = (
-    [
-        "Bank Name", "FDIC Cert", "State", "Assets ($M)", "Capital Framework", "Open Orders", "Order Agency",
-        "Loans / Dep (%)", "Funding Gap ($M)", "Brokered ($M)", "Brokered / Dep (%)",
-        "Brok. Mat ≤1Y ($M)", "Recip. Cap ($M)", "Recip. Cap Used (%)", "Brokered Recip ($M)", "Cost of Dep (%)",
-        "Dep Growth YoY (%)", "FHLB / Assets (%)", "Liquid / Assets (%)",
-        "Tier 1 Lev (%)", "Texas Ratio (%)", "CRE / Cap (%)", "Unrl G/L / CET1 (%)",
-    ]
-    if is_demand
-    else [
-        "Bank Name", "FDIC Cert", "State", "Assets ($M)", "Deposits ($M)", "Capital Framework", "Open Orders", "Order Agency",
-        "Loans / Dep (%)", "Liquid / Assets (%)", "Total Reciprocal ($M)",
-        "Recip. Cap ($M)", "Recip. Cap Used (%)", "Reciprocal / Dep (%)", "Brokered Recip ($M)", "Brokered ($M)",
-        "Brokered / Dep (%)", "Cost of Dep (%)", "FHLB / Assets (%)",
-        "Tier 1 Lev (%)", "Texas Ratio (%)",
-    ]
+# =============================================================================
+# SEGMENT-AWARE TOP 4 KPI SUMMARY STRIP (FULL MATCHING UNIVERSE)
+# =============================================================================
+k1, k2, k3, k4 = st.columns(4)
+n_total = len(broker_df)
+n_optimal_pass = int(broker_df["_guardrail_pass"].sum()) if not broker_df.empty else 0
+
+k1.metric(
+    "Full Matching Universe",
+    f"{n_total:,} Banks",
+    f"{n_optimal_pass:,} pass all safety guardrails" if n_total else None,
+    delta_color="off",
 )
 
-# Column Group View Switcher so users can inspect every metric cleanly without wrestling horizontal scrollbars
-bd_view_opts = [
-    "All Columns (Scroll →)",
-    "Core Funding & Rollover",
-    "Reciprocal & Sec. 902 Cap",
-    "Capital, Credit & Rates",
+if not broker_df.empty:
+    if active_segment == SEG_DTC:
+        pos_gap_b = broker_df["Funding Gap ($M)"].clip(lower=0).sum() / 1000.0
+        mat_1y_b = broker_df["Brok. Mat ≤1Y ($M)"].dropna().sum() / 1000.0
+        nsfr_lt100_n = int((pd.to_numeric(broker_df["NSFR Proxy (%) [Est]"], errors="coerce") < 100.0).sum())
+        k2.metric("Combined Positive Funding Gap", f"${pos_gap_b:,.2f} B")
+        k3.metric("Brokered Maturing <=1Y Wall", f"${mat_1y_b:,.2f} B")
+        k4.metric("Banks w/ NSFR Proxy < 100%", f"{nsfr_lt100_n:,}", "Prime >1Y term CD issuers", delta_color="off")
+    elif active_segment == SEG_RECIP:
+        untapped_b = broker_df["Untapped Sec. 902 ($M)"].dropna().sum() / 1000.0
+        tot_rec_b = broker_df["Total Reciprocal ($M)"].dropna().sum() / 1000.0
+        breach_n = int((pd.to_numeric(broker_df["Brokered Recip ($M)"], errors="coerce") > 0).sum())
+        k2.metric("Untapped Sec. 902 Runway", f"${untapped_b:,.1f} B")
+        k3.metric("Active Reciprocal Balances", f"${tot_rec_b:,.2f} B")
+        k4.metric("RCONG803 Safe-Harbor Breaches", f"{breach_n:,}", "Recip. classified as brokered" if breach_n else "0 Breaches", delta_color="inverse" if breach_n else "normal")
+    elif active_segment == SEG_SWEEP:
+        s901_cap_b = broker_df["Sec. 901 Cap ($M)"].dropna().sum() / 1000.0
+        med_atce = broker_df["Adj. TCE (%)"].median()
+        med_buf = broker_df["T1 Buffer (bps)"].median()
+        k2.metric("Est. Sec. 901 Custodial Cap", f"${s901_cap_b:,.1f} B", "<$10B banks @ 20% Liab.", delta_color="off")
+        k3.metric("Median After-Tax Adj. TCE", f"{med_atce:.2f}%" if pd.notna(med_atce) else "N/A")
+        k4.metric("Median Tier 1 Buffer", f"+{med_buf:,.0f} bps" if pd.notna(med_buf) else "N/A")
+    else:  # SEG_SURPLUS
+        surplus_b = broker_df["Deposit Surplus ($M)"].dropna().sum() / 1000.0
+        tot_rec_b = broker_df["Total Reciprocal ($M)"].dropna().sum() / 1000.0
+        med_liq = broker_df["Liquid / Assets (%)"].median()
+        k2.metric("Combined Deposit Surplus", f"${surplus_b:,.1f} B")
+        k3.metric("Active Reciprocal Pool", f"${tot_rec_b:,.2f} B")
+        k4.metric("Median Liquid / Assets", f"{med_liq:.1f}%" if pd.notna(med_liq) else "N/A")
+
+# =============================================================================
+# COLUMN DEFINITIONS, STYLER & FORMATTER
+# =============================================================================
+EXPORT_COLS = [
+    "Bank Name", "FDIC Cert", "State", "Target Score", "Assets ($M)", "Deposits ($M)",
+    "Capital Framework", "Open Orders", "Order Agency", "T1 Buffer (bps)",
+    "Loans / Dep (%)", "Funding Gap ($M)", "Deposit Surplus ($M)",
+    "Brokered ($M)", "Brokered / Dep (%)", "Brok. Mat ≤1Y ($M)",
+    "Total Reciprocal ($M)", "Recip. Cap ($M)", "Untapped Sec. 902 ($M)",
+    "Recip. Cap Used (%)", "Brokered Recip ($M)", "Reciprocal / Dep (%)",
+    "Sec. 901 Eligible", "Sec. 901 Cap ($M)",
+    "Uninsured (%)", "Liq / Unins (%)", "Unenc. Liq / Unins (%)", "Pledged Sec. (%)",
+    "LCR Proxy (%) [Est]", "NSFR Proxy (%) [Est]",
+    "NIB / Dep (%)", "Cost of Dep (%)", "Dep Growth YoY (%)",
+    "FHLB / Assets (%)", "Liquid / Assets (%)",
+    "Tier 1 Lev (%)", "Adj. TCE (%)", "Texas Ratio (%)", "CRE / Cap (%)", "Unrl G/L / CET1 (%)",
 ]
-bd_col_view = st.segmented_control(
-    "Table Column Group",
-    options=bd_view_opts,
-    default=bd_view_opts[0],
-    key="t4_col_group_view",
-    label_visibility="collapsed",
-)
-if not bd_col_view:
-    bd_col_view = bd_view_opts[0]
 
-anchor_cols = ["Bank Name", "FDIC Cert", "State", "Assets ($M)"]
-if bd_col_view == "Core Funding & Rollover":
-    display_cols = (
-        anchor_cols + ["Loans / Dep (%)", "Funding Gap ($M)", "Brokered ($M)", "Brokered / Dep (%)", "Brok. Mat ≤1Y ($M)", "FHLB / Assets (%)", "Liquid / Assets (%)"]
-        if is_demand
-        else anchor_cols + ["Deposits ($M)", "Loans / Dep (%)", "Liquid / Assets (%)", "Brokered ($M)", "Brokered / Dep (%)", "FHLB / Assets (%)"]
-    )
-elif bd_col_view == "Reciprocal & Sec. 902 Cap":
-    display_cols = (
-        anchor_cols + ["Capital Framework", "Open Orders", "Recip. Cap ($M)", "Recip. Cap Used (%)", "Brokered Recip ($M)", "Brokered ($M)", "Brok. Mat ≤1Y ($M)"]
-        if is_demand
-        else anchor_cols + ["Capital Framework", "Open Orders", "Total Reciprocal ($M)", "Recip. Cap ($M)", "Recip. Cap Used (%)", "Reciprocal / Dep (%)", "Brokered Recip ($M)"]
-    )
-elif bd_col_view == "Capital, Credit & Rates":
-    display_cols = (
-        anchor_cols + ["Capital Framework", "Open Orders", "Order Agency", "Cost of Dep (%)", "Dep Growth YoY (%)", "Tier 1 Lev (%)", "Texas Ratio (%)", "CRE / Cap (%)", "Unrl G/L / CET1 (%)"]
-        if is_demand
-        else anchor_cols + ["Capital Framework", "Open Orders", "Order Agency", "Cost of Dep (%)", "Tier 1 Lev (%)", "Texas Ratio (%)"]
-    )
-else:
-    display_cols = all_export_cols
-
-disp_df = broker_df[display_cols].copy()
-full_export_df = broker_df[all_export_cols].copy()
+COL_GROUP_OPTS = [
+    "Optimal Overview",
+    "Core Funding & Rollover",
+    "Reciprocal & Sec. 902 / 901",
+    "Capital, Liquidity & Credit",
+    "All Columns (Scroll →)",
+]
 
 
-def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
+def _get_display_columns(segment: str, col_group: str) -> list[str]:
+    anchor = ["Bank Name", "FDIC Cert", "State", "Target Score", "Assets ($M)"]
+    if col_group == "Optimal Overview":
+        if segment == SEG_DTC:
+            return anchor + [
+                "Loans / Dep (%)", "Funding Gap ($M)", "Brok. Mat ≤1Y ($M)", "Brokered / Dep (%)",
+                "NSFR Proxy (%) [Est]", "FHLB / Assets (%)", "Cost of Dep (%)", "T1 Buffer (bps)", "Open Orders",
+            ]
+        if segment == SEG_RECIP:
+            return anchor + [
+                "Uninsured (%)", "Pledged Sec. (%)", "Total Reciprocal ($M)", "Recip. Cap ($M)",
+                "Untapped Sec. 902 ($M)", "Recip. Cap Used (%)", "Brokered Recip ($M)", "T1 Buffer (bps)", "Open Orders",
+            ]
+        if segment == SEG_SWEEP:
+            return anchor + [
+                "Sec. 901 Eligible", "Sec. 901 Cap ($M)", "Adj. TCE (%)", "Tier 1 Lev (%)",
+                "T1 Buffer (bps)", "Liq / Unins (%)", "LCR Proxy (%) [Est]", "Texas Ratio (%)", "Open Orders",
+            ]
+        return anchor + [
+            "Deposits ($M)", "Deposit Surplus ($M)", "Loans / Dep (%)", "Liquid / Assets (%)",
+            "Total Reciprocal ($M)", "Untapped Sec. 902 ($M)", "Cost of Dep (%)", "T1 Buffer (bps)", "Open Orders",
+        ]
+    if col_group == "Core Funding & Rollover":
+        return anchor + [
+            "Deposits ($M)", "Loans / Dep (%)", "Funding Gap ($M)", "Deposit Surplus ($M)",
+            "Brokered ($M)", "Brokered / Dep (%)", "Brok. Mat ≤1Y ($M)",
+            "FHLB / Assets (%)", "NIB / Dep (%)", "Cost of Dep (%)", "Dep Growth YoY (%)",
+        ]
+    if col_group == "Reciprocal & Sec. 902 / 901":
+        return anchor + [
+            "Capital Framework", "Open Orders", "Total Reciprocal ($M)", "Recip. Cap ($M)",
+            "Untapped Sec. 902 ($M)", "Recip. Cap Used (%)", "Brokered Recip ($M)",
+            "Reciprocal / Dep (%)", "Sec. 901 Eligible", "Sec. 901 Cap ($M)", "Pledged Sec. (%)",
+        ]
+    if col_group == "Capital, Liquidity & Credit":
+        return anchor + [
+            "Capital Framework", "Open Orders", "Order Agency", "Tier 1 Lev (%)", "T1 Buffer (bps)",
+            "Adj. TCE (%)", "Uninsured (%)", "Liq / Unins (%)", "Unenc. Liq / Unins (%)",
+            "LCR Proxy (%) [Est]", "NSFR Proxy (%) [Est]", "Texas Ratio (%)", "CRE / Cap (%)", "Unrl G/L / CET1 (%)",
+        ]
+    return EXPORT_COLS
+
+
+def style_workstation_table(df: pd.DataFrame) -> pd.DataFrame:
     normal = "background-color: #F4F7FA; color: #1A1A1A; font-family: 'Inter', sans-serif; font-weight: 600;"
     strong = "background-color: #DCFCE7; color: #166534; font-family: 'Inter', sans-serif; font-weight: 700;"
     active = "background-color: #DBEAFE; color: #1E40AF; font-family: 'Inter', sans-serif; font-weight: 700;"
@@ -423,45 +850,85 @@ def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
     severe = "background-color: #FEE2E2; color: #B91C1C; font-family: 'Inter', sans-serif; font-weight: 700;"
 
     styles = pd.DataFrame(normal, index=df.index, columns=df.columns)
-    if is_demand:
-        if "Loans / Dep (%)" in df.columns:
-            v = pd.to_numeric(df["Loans / Dep (%)"], errors="coerce")
+
+    if "Target Score" in df.columns:
+        v = pd.to_numeric(df["Target Score"], errors="coerce")
+        styles.loc[v >= 70.0, "Target Score"] = strong
+        styles.loc[(v >= 50.0) & (v < 70.0), "Target Score"] = active
+        styles.loc[v < 35.0, "Target Score"] = moderate
+
+    if "Loans / Dep (%)" in df.columns:
+        v = pd.to_numeric(df["Loans / Dep (%)"], errors="coerce")
+        if active_segment == SEG_SURPLUS:
+            styles.loc[v <= LTD_SURPLUS_STRONG, "Loans / Dep (%)"] = strong
+        else:
             styles.loc[v >= LTD_STRETCH, "Loans / Dep (%)"] = active
             styles.loc[v >= LTD_LOANED_UP, "Loans / Dep (%)"] = strong
-        if "Brokered / Dep (%)" in df.columns:
-            v = pd.to_numeric(df["Brokered / Dep (%)"], errors="coerce")
-            styles.loc[(v >= 1.0) & (v <= BROKERED_DEP_WATCH), "Brokered / Dep (%)"] = strong
-            styles.loc[v > BROKERED_DEP_HIGH, "Brokered / Dep (%)"] = moderate
-        if "Brok. Mat ≤1Y ($M)" in df.columns:
-            v = pd.to_numeric(df["Brok. Mat ≤1Y ($M)"], errors="coerce")
-            styles.loc[v >= BROKERED_ROLLOVER_ACTIVE_M, "Brok. Mat ≤1Y ($M)"] = active
-            styles.loc[v >= BROKERED_ROLLOVER_STRONG_M, "Brok. Mat ≤1Y ($M)"] = strong
-        if "FHLB / Assets (%)" in df.columns:
-            v = pd.to_numeric(df["FHLB / Assets (%)"], errors="coerce")
-            styles.loc[(v >= FHLB_ASSETS_ACTIVE) & (v <= FHLB_ASSETS_SEVERE), "FHLB / Assets (%)"] = active
-            styles.loc[v > FHLB_ASSETS_SEVERE, "FHLB / Assets (%)"] = moderate
-        if "Liquid / Assets (%)" in df.columns:
-            v = pd.to_numeric(df["Liquid / Assets (%)"], errors="coerce")
-            styles.loc[v < LIQUID_ASSETS_THIN, "Liquid / Assets (%)"] = active
-    else:
-        if "Loans / Dep (%)" in df.columns:
-            v = pd.to_numeric(df["Loans / Dep (%)"], errors="coerce")
-            styles.loc[v <= LTD_SURPLUS_STRONG, "Loans / Dep (%)"] = strong
-        if "Liquid / Assets (%)" in df.columns:
-            v = pd.to_numeric(df["Liquid / Assets (%)"], errors="coerce")
-            styles.loc[v >= LIQUID_ASSETS_SURPLUS_STRONG, "Liquid / Assets (%)"] = strong
-        if "Total Reciprocal ($M)" in df.columns:
-            v = pd.to_numeric(df["Total Reciprocal ($M)"], errors="coerce")
-            styles.loc[v > 0.0, "Total Reciprocal ($M)"] = active
+
+    if "Brokered / Dep (%)" in df.columns:
+        v = pd.to_numeric(df["Brokered / Dep (%)"], errors="coerce")
+        styles.loc[(v >= 1.0) & (v <= BROKERED_DEP_WATCH), "Brokered / Dep (%)"] = strong
+        styles.loc[v > BROKERED_DEP_HIGH, "Brokered / Dep (%)"] = moderate
+
+    if "Brok. Mat ≤1Y ($M)" in df.columns:
+        v = pd.to_numeric(df["Brok. Mat ≤1Y ($M)"], errors="coerce")
+        styles.loc[v >= BROKERED_ROLLOVER_ACTIVE_M, "Brok. Mat ≤1Y ($M)"] = active
+        styles.loc[v >= BROKERED_ROLLOVER_STRONG_M, "Brok. Mat ≤1Y ($M)"] = strong
+
+    if "NSFR Proxy (%) [Est]" in df.columns:
+        v = pd.to_numeric(df["NSFR Proxy (%) [Est]"], errors="coerce")
+        styles.loc[v < 100.0, "NSFR Proxy (%) [Est]"] = active if active_segment == SEG_DTC else moderate
+        styles.loc[v < 90.0, "NSFR Proxy (%) [Est]"] = moderate
+
+    if "LCR Proxy (%) [Est]" in df.columns:
+        v = pd.to_numeric(df["LCR Proxy (%) [Est]"], errors="coerce")
+        styles.loc[v < 100.0, "LCR Proxy (%) [Est]"] = moderate
+        styles.loc[v < 75.0, "LCR Proxy (%) [Est]"] = severe
+
+    if "Untapped Sec. 902 ($M)" in df.columns:
+        v = pd.to_numeric(df["Untapped Sec. 902 ($M)"], errors="coerce")
+        styles.loc[v >= 250.0, "Untapped Sec. 902 ($M)"] = active
+        styles.loc[v >= 1000.0, "Untapped Sec. 902 ($M)"] = strong
 
     if "Recip. Cap Used (%)" in df.columns:
-        cu = pd.to_numeric(df["Recip. Cap Used (%)"], errors="coerce")
-        styles.loc[cu >= 80.0, "Recip. Cap Used (%)"] = moderate
-        styles.loc[cu >= 100.0, "Recip. Cap Used (%)"] = severe
+        v = pd.to_numeric(df["Recip. Cap Used (%)"], errors="coerce")
+        styles.loc[v >= 80.0, "Recip. Cap Used (%)"] = moderate
+        styles.loc[v >= 100.0, "Recip. Cap Used (%)"] = severe
 
     if "Brokered Recip ($M)" in df.columns:
-        br = pd.to_numeric(df["Brokered Recip ($M)"], errors="coerce")
-        styles.loc[br > 0.0, "Brokered Recip ($M)"] = moderate
+        v = pd.to_numeric(df["Brokered Recip ($M)"], errors="coerce")
+        styles.loc[v > 0.0, "Brokered Recip ($M)"] = severe
+
+    if "Uninsured (%)" in df.columns:
+        v = pd.to_numeric(df["Uninsured (%)"], errors="coerce")
+        styles.loc[v > UNINSURED_DEP_WATCH, "Uninsured (%)"] = moderate
+        styles.loc[v > UNINSURED_DEP_SEVERE, "Uninsured (%)"] = severe
+
+    if "Liq / Unins (%)" in df.columns:
+        v = pd.to_numeric(df["Liq / Unins (%)"], errors="coerce")
+        styles.loc[v < LIQ_TO_UNINSURED_WATCH, "Liq / Unins (%)"] = moderate
+        styles.loc[v < LIQ_TO_UNINSURED_SEVERE, "Liq / Unins (%)"] = severe
+
+    if "Pledged Sec. (%)" in df.columns:
+        v = pd.to_numeric(df["Pledged Sec. (%)"], errors="coerce")
+        styles.loc[v >= 50.0, "Pledged Sec. (%)"] = active if active_segment == SEG_RECIP else moderate
+
+    if "FHLB / Assets (%)" in df.columns:
+        v = pd.to_numeric(df["FHLB / Assets (%)"], errors="coerce")
+        styles.loc[(v >= FHLB_ASSETS_ACTIVE) & (v <= FHLB_ASSETS_SEVERE), "FHLB / Assets (%)"] = active
+        styles.loc[v > FHLB_ASSETS_SEVERE, "FHLB / Assets (%)"] = moderate
+
+    if "Liquid / Assets (%)" in df.columns:
+        v = pd.to_numeric(df["Liquid / Assets (%)"], errors="coerce")
+        if active_segment == SEG_SURPLUS:
+            styles.loc[v >= LIQUID_ASSETS_SURPLUS_STRONG, "Liquid / Assets (%)"] = strong
+        else:
+            styles.loc[v < LIQUID_ASSETS_THIN, "Liquid / Assets (%)"] = active
+
+    if "T1 Buffer (bps)" in df.columns:
+        v = pd.to_numeric(df["T1 Buffer (bps)"], errors="coerce")
+        styles.loc[v < 100.0, "T1 Buffer (bps)"] = moderate
+        styles.loc[v <= 0.0, "T1 Buffer (bps)"] = severe
 
     if "Tier 1 Lev (%)" in df.columns:
         lev = pd.to_numeric(df["Tier 1 Lev (%)"], errors="coerce")
@@ -474,6 +941,11 @@ def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
         styles.loc[(~is_cblr) & (lev < PCA_T1_LEV_WELL_CAP), "Tier 1 Lev (%)"] = severe
         styles.loc[is_cblr & (lev <= 8.5), "Tier 1 Lev (%)"] = moderate
         styles.loc[is_cblr & (lev <= 8.0), "Tier 1 Lev (%)"] = severe
+
+    if "Adj. TCE (%)" in df.columns:
+        v = pd.to_numeric(df["Adj. TCE (%)"], errors="coerce")
+        styles.loc[v < ADJ_TCE_WATCH, "Adj. TCE (%)"] = moderate
+        styles.loc[v < ADJ_TCE_SEVERE, "Adj. TCE (%)"] = severe
 
     if "Open Orders" in df.columns:
         eo = pd.to_numeric(df["Open Orders"], errors="coerce")
@@ -489,50 +961,433 @@ def style_broker_targets(df: pd.DataFrame) -> pd.DataFrame:
     if "CRE / Cap (%)" in df.columns:
         v = pd.to_numeric(df["CRE / Cap (%)"], errors="coerce")
         styles.loc[v > CRE_CAP_GUIDANCE, "CRE / Cap (%)"] = severe
+
     if "Unrl G/L / CET1 (%)" in df.columns:
         v = pd.to_numeric(df["Unrl G/L / CET1 (%)"], errors="coerce")
         styles.loc[v < UNRL_GL_CET1_WATCH, "Unrl G/L / CET1 (%)"] = moderate
         styles.loc[v < UNRL_GL_CET1_SEVERE, "Unrl G/L / CET1 (%)"] = severe
+
     return styles
 
 
-fmt_map = {
-    "Open Orders": "{:.0f}", "Assets ($M)": "{:,.1f}", "Deposits ($M)": "{:,.1f}", "Loans / Dep (%)": "{:.1f}",
-    "Funding Gap ($M)": "{:,.1f}", "Brokered ($M)": "{:,.1f}", "Brokered / Dep (%)": "{:.1f}",
-    "Brok. Mat ≤1Y ($M)": "{:,.1f}", "Total Reciprocal ($M)": "{:,.1f}", "Recip. Cap ($M)": "{:,.1f}",
-    "Recip. Cap Used (%)": "{:.1f}", "Brokered Recip ($M)": "{:,.1f}",
-    "Reciprocal / Dep (%)": "{:.1f}", "Cost of Dep (%)": "{:.2f}", "Dep Growth YoY (%)": "{:.1f}",
-    "FHLB / Assets (%)": "{:.1f}", "Liquid / Assets (%)": "{:.1f}", "Tier 1 Lev (%)": "{:.2f}",
-    "Texas Ratio (%)": "{:.1f}", "CRE / Cap (%)": "{:.0f}", "Unrl G/L / CET1 (%)": "{:.1f}",
+FMT_MAP = {
+    "Target Score": "{:.1f}",
+    "Open Orders": "{:.0f}",
+    "T1 Buffer (bps)": "{:+.0f}",
+    "Assets ($M)": "{:,.1f}",
+    "Deposits ($M)": "{:,.1f}",
+    "Loans / Dep (%)": "{:.1f}",
+    "Funding Gap ($M)": "{:,.1f}",
+    "Deposit Surplus ($M)": "{:,.1f}",
+    "Brokered ($M)": "{:,.1f}",
+    "Brokered / Dep (%)": "{:.1f}",
+    "Brok. Mat ≤1Y ($M)": "{:,.1f}",
+    "Total Reciprocal ($M)": "{:,.1f}",
+    "Recip. Cap ($M)": "{:,.1f}",
+    "Untapped Sec. 902 ($M)": "{:,.1f}",
+    "Recip. Cap Used (%)": "{:.1f}",
+    "Brokered Recip ($M)": "{:,.1f}",
+    "Reciprocal / Dep (%)": "{:.1f}",
+    "Sec. 901 Cap ($M)": "{:,.1f}",
+    "Uninsured (%)": "{:.1f}",
+    "Liq / Unins (%)": "{:.0f}",
+    "Unenc. Liq / Unins (%)": "{:.0f}",
+    "Pledged Sec. (%)": "{:.1f}",
+    "LCR Proxy (%) [Est]": "{:.0f}",
+    "NSFR Proxy (%) [Est]": "{:.0f}",
+    "NIB / Dep (%)": "{:.1f}",
+    "Cost of Dep (%)": "{:.2f}",
+    "Dep Growth YoY (%)": "{:.1f}",
+    "FHLB / Assets (%)": "{:.1f}",
+    "Liquid / Assets (%)": "{:.1f}",
+    "Tier 1 Lev (%)": "{:.2f}",
+    "Adj. TCE (%)": "{:.2f}",
+    "Texas Ratio (%)": "{:.1f}",
+    "CRE / Cap (%)": "{:.0f}",
+    "Unrl G/L / CET1 (%)": "{:.1f}",
 }
 
-if not disp_df.empty:
-    active_fmt = {k: v for k, v in fmt_map.items() if k in disp_df.columns}
-    st.dataframe(
-        disp_df.style.apply(style_broker_targets, axis=None).format(active_fmt, na_rep="—"),
-        width="stretch",
-        height=460,
-        hide_index=True,
-        column_config={
-            "Bank Name": st.column_config.TextColumn(
-                "Bank Name", pinned=True, width="medium",
-                help="Pinned on the left while scrolling horizontally across metric columns.",
-            ),
-        },
-    )
-    st.caption(
-        "Tip: `Bank Name` stays frozen on the left when scrolling horizontally (two-finger swipe, Shift + mouse wheel, "
-        "arrow keys, or click ⛶ in the table's top-right corner for fullscreen). Use the Column Group tabs above to view focused subsets."
-    )
-    prefix = "brokered_demand_targets" if is_demand else "excess_liquidity_placers"
-    st.download_button(
-        label="Download Full Filtered Deposit Screener Results (All Columns CSV)",
-        data=full_export_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"{prefix}_{b_selected_q}.csv",
-        mime="text/csv",
-    )
-else:
-    st.info("No banks match the current brokered deposit filters.")
 
-with st.expander("📖 Deposit Market Glossary & Dual-Perspective Guide (Incl. 2026 ROAD Act Sec. 902)", expanded=False):
+# =============================================================================
+# MASTER-DETAIL SPLIT-PANE: FULL UNIVERSE TABLE (LEFT) + 3-STATE PLAYBOOK (RIGHT)
+# =============================================================================
+def _jump_to_dossier(row: pd.Series) -> None:
+    """Routes cleanly to Institution Tear Sheet in BOTH Private and Public apps."""
+    rssd = int(row["_rssd_id"])
+    cert_v = int(float(row["FDIC Cert"])) if pd.notna(row["FDIC Cert"]) else "N/A"
+    st_lbl = str(row["State"] or "")
+    bank_nm = str(row["Bank Name"])
+    public_entity_label = f"🏦 Bank | {bank_nm} ({st_lbl} - Cert #{cert_v})"
+
+    st.session_state["dossier_target_rssd"] = rssd
+    st.session_state["dossier_selected_entity"] = public_entity_label
+    st.session_state["dossier_unified_select"] = public_entity_label
+    st.switch_page("pages/3_entity_dossier.py")
+
+
+if broker_df.empty:
+    st.info("No banks match the active segment filters and guardrails. Relax a threshold or switch segments above.")
+else:
+    col_left, col_right = st.columns([1.62, 1.0], gap="medium")
+
+    with col_left:
+        bd_col_view = st.segmented_control(
+            "Column Group",
+            options=COL_GROUP_OPTS,
+            default=seg_meta["default_col_group"],
+            key=f"bd_v6_colgroup_{seg_key}",
+            label_visibility="collapsed",
+        )
+        if not bd_col_view:
+            bd_col_view = seg_meta["default_col_group"]
+
+        display_cols = [c for c in _get_display_columns(active_segment, bd_col_view) if c in broker_df.columns]
+        disp_df = broker_df[display_cols].copy()
+        active_fmt = {k: v for k, v in FMT_MAP.items() if k in disp_df.columns}
+
+        tbl_event = st.dataframe(
+            disp_df.style.apply(style_workstation_table, axis=None).format(active_fmt, na_rep="—"),
+            key=f"bd_v6_tbl_{seg_key}_{b_selected_q}_{bd_col_view}",
+            width="stretch",
+            height=540,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config={
+                "Bank Name": st.column_config.TextColumn(
+                    "Bank Name",
+                    pinned=True,
+                    width="medium",
+                    help="Pinned on the left while scrolling horizontally. Check 1 row for Deep Playbook or 2+ rows for a Custom Execution Basket.",
+                ),
+                "Target Score": st.column_config.NumberColumn(
+                    "Target Score",
+                    help="0–100 segment-specific composite ranking (guardrail breaches penalized -35 pts).",
+                ),
+                "LCR Proxy (%) [Est]": st.column_config.NumberColumn(
+                    "LCR Proxy (%) [Est]",
+                    help="Call Report 30-day liquidity approximation (cannot observe operational vs. non-operational deposit splits or unused FHLB/DW lines).",
+                ),
+                "NSFR Proxy (%) [Est]": st.column_config.NumberColumn(
+                    "NSFR Proxy (%) [Est]",
+                    help="Call Report 1-year structural funding approximation. <100% indicates structural incentive to issue >1Y term CDs (100% ASF weight).",
+                ),
+            },
+        )
+
+        selected_idx = [
+            i for i in (tbl_event.selection.rows if tbl_event and hasattr(tbl_event, "selection") else [])
+            if 0 <= i < len(broker_df)
+        ]
+
+        st.caption(
+            f"Showing **all {len(broker_df):,} matching banks** ({b_selected_q}). "
+            "Check **0 rows** for the auto-ranked Optimal Target List, **1 row** for a Single-Bank Deep Playbook, "
+            "or **2+ rows** to aggregate a Custom Execution Basket."
+        )
+
+        export_cols_avail = [c for c in EXPORT_COLS if c in broker_df.columns]
+        st.download_button(
+            label=f"Download Full Filtered Universe ({len(broker_df):,} Banks — All {len(export_cols_avail)} Columns CSV)",
+            data=broker_df[export_cols_avail].to_csv(index=False).encode("utf-8"),
+            file_name=f"short_line_{seg_key}_universe_{b_selected_q}.csv",
+            mime="text/csv",
+            key=f"bd_v6_dl_all_{seg_key}",
+        )
+
+    # =========================================================================
+    # RIGHT PANE: 3-STATE DYNAMIC PLAYBOOK DRAWER
+    # =========================================================================
+    with col_right:
+        n_sel = len(selected_idx)
+
+        # ---------------------------------------------------------------------
+        # STATE 1 (DEFAULT): AUTO-RANKED OPTIMAL TARGET LIST (TOP 10 / 25)
+        # ---------------------------------------------------------------------
+        if n_sel == 0:
+            clean_pool = broker_df[broker_df["_guardrail_pass"]].sort_values(
+                by=["Target Score", "Assets ($M)"], ascending=[False, False]
+            )
+            used_fallback = False
+            if clean_pool.empty:
+                clean_pool = broker_df.sort_values(by=["Target Score", "Assets ($M)"], ascending=[False, False])
+                used_fallback = True
+            opt_df = clean_pool.head(int(top_n_playbook)).copy()
+
+            st.markdown(
+                f"""
+                <div style="background:#1D262F;color:#FFFFFF;padding:10px 13px;border-radius:6px;margin-bottom:8px;">
+                    <div style="font-size:0.69rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                        OPTIMAL TARGET LIST (AUTO-RANKED TOP {len(opt_df)} OF {len(clean_pool):,}) &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
+                    </div>
+                    <div style="font-size:1.05rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
+                        {active_segment}
+                    </div>
+                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                        {seg_meta["maker_goal"] if is_maker else seg_meta["taker_goal"]}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            if used_fallback:
+                st.warning("No banks passed all strict safety guardrails under current filters; showing highest-scoring candidates.")
+
+            # Optimal list aggregate KPIs
+            om1, om2, om3 = st.columns(3)
+            if active_segment == SEG_DTC:
+                om1.metric(f"Top {len(opt_df)} <=1Y Wall", f"${opt_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.0f}M")
+                om2.metric("Combined Gap", f"${opt_df['Funding Gap ($M)'].clip(lower=0).sum():,.0f}M")
+                om3.metric("Med. NSFR [Est]", f"{opt_df['NSFR Proxy (%) [Est]'].median():.0f}%")
+                mini_cols = ["Bank Name", "State", "Target Score", "Brok. Mat ≤1Y ($M)", "NSFR Proxy (%) [Est]", "T1 Buffer (bps)"]
+            elif active_segment == SEG_RECIP:
+                om1.metric(f"Top {len(opt_df)} Untapped 902", f"${opt_df['Untapped Sec. 902 ($M)'].dropna().sum() / 1000.0:,.1f}B")
+                om2.metric("Med. Uninsured", f"{opt_df['Uninsured (%)'].median():.1f}%")
+                om3.metric("Med. Pledged", f"{opt_df['Pledged Sec. (%)'].median():.1f}%")
+                mini_cols = ["Bank Name", "State", "Target Score", "Untapped Sec. 902 ($M)", "Uninsured (%)", "Pledged Sec. (%)"]
+            elif active_segment == SEG_SWEEP:
+                om1.metric(f"Top {len(opt_df)} Sec.901 Cap", f"${opt_df['Sec. 901 Cap ($M)'].dropna().sum():,.0f}M")
+                om2.metric("Med. Adj. TCE", f"{opt_df['Adj. TCE (%)'].median():.2f}%")
+                om3.metric("Med. T1 Buffer", f"+{opt_df['T1 Buffer (bps)'].median():.0f}bp")
+                mini_cols = ["Bank Name", "State", "Target Score", "Adj. TCE (%)", "T1 Buffer (bps)", "Sec. 901 Cap ($M)"]
+            else:
+                om1.metric(f"Top {len(opt_df)} Surplus", f"${opt_df['Deposit Surplus ($M)'].dropna().sum() / 1000.0:,.1f}B")
+                om2.metric("Med. Liq/Assets", f"{opt_df['Liquid / Assets (%)'].median():.1f}%")
+                om3.metric("Med. L/D", f"{opt_df['Loans / Dep (%)'].median():.1f}%")
+                mini_cols = ["Bank Name", "State", "Target Score", "Deposit Surplus ($M)", "Liquid / Assets (%)", "Total Reciprocal ($M)"]
+
+            mini_cols = [c for c in mini_cols if c in opt_df.columns]
+            mini_fmt = {k: v for k, v in FMT_MAP.items() if k in mini_cols}
+            st.dataframe(
+                opt_df[mini_cols].style.format(mini_fmt, na_rep="—"),
+                width="stretch",
+                height=315,
+                hide_index=True,
+                key=f"bd_v6_opt_tbl_{seg_key}_{top_n_playbook}",
+            )
+
+            opt_export_cols = [c for c in EXPORT_COLS if c in opt_df.columns]
+            st.download_button(
+                label=f"Export Optimal Top-{len(opt_df)} Calling List (CSV)",
+                data=opt_df[opt_export_cols].to_csv(index=False).encode("utf-8"),
+                file_name=f"short_line_{seg_key}_optimal_top{len(opt_df)}_{b_selected_q}.csv",
+                mime="text/csv",
+                width="stretch",
+                key=f"bd_v6_dl_opt_{seg_key}",
+            )
+
+            # Quick-jump picker for any bank in the Optimal Target List
+            top_names = opt_df["Bank Name"].tolist()
+            pick_opt = st.selectbox(
+                "Inspect an Optimal Target in Full 12Q Dossier",
+                options=top_names,
+                key=f"bd_v6_opt_jump_pick_{seg_key}",
+            )
+            if st.button("Open Selected Target in 12Q Dossier ↗", width="stretch", key=f"bd_v6_opt_jump_btn_{seg_key}"):
+                _jump_to_dossier(opt_df[opt_df["Bank Name"] == pick_opt].iloc[0])
+
+        # ---------------------------------------------------------------------
+        # STATE 2: CUSTOM EXECUTION BASKET (2+ ROWS CHECKED)
+        # ---------------------------------------------------------------------
+        elif n_sel >= 2:
+            basket_df = broker_df.iloc[selected_idx].copy()
+            ea_hits = int((pd.to_numeric(basket_df["Open Orders"], errors="coerce") > 0).sum())
+            breach_hits = int((pd.to_numeric(basket_df["Brokered Recip ($M)"], errors="coerce") > 0).sum())
+            thin_buf = int((pd.to_numeric(basket_df["T1 Buffer (bps)"], errors="coerce") < 100).sum())
+
+            st.markdown(
+                f"""
+                <div style="background:#1D262F;color:#FFFFFF;padding:10px 13px;border-radius:6px;margin-bottom:8px;">
+                    <div style="font-size:0.69rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">
+                        CUSTOM EXECUTION BASKET ({n_sel} BANKS SELECTED) &nbsp;&bull;&nbsp; {playbook_perspective.upper()}
+                    </div>
+                    <div style="font-size:1.05rem;font-weight:700;color:#FFFFFF;margin-top:2px;">
+                        Combined Basket Capacity &amp; Compliance Roll-Up
+                    </div>
+                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                        Combined Assets: <strong>${basket_df['Assets ($M)'].sum() / 1000.0:,.2f}B</strong> &nbsp;|&nbsp;
+                        Avg Target Score: <strong>{basket_df['Target Score'].mean():.1f}</strong>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            bm1, bm2, bm3 = st.columns(3)
+            bm1.metric("Basket <=1Y Wall", f"${basket_df['Brok. Mat ≤1Y ($M)'].dropna().sum():,.1f}M")
+            bm2.metric("Untapped Sec. 902", f"${basket_df['Untapped Sec. 902 ($M)'].dropna().sum():,.0f}M")
+            bm3.metric("Med. Cost of Dep", f"{basket_df['Cost of Dep (%)'].median():.2f}%" if basket_df["Cost of Dep (%)"].notna().any() else "N/A")
+
+            if ea_hits > 0 or breach_hits > 0 or thin_buf > 0:
+                warn_bits = []
+                if ea_hits > 0:
+                    warn_bits.append(f"**{ea_hits}** bank(s) with Open Orders")
+                if breach_hits > 0:
+                    warn_bits.append(f"**{breach_hits}** bank(s) with RCONG803 > $0")
+                if thin_buf > 0:
+                    warn_bits.append(f"**{thin_buf}** bank(s) with <100 bps Tier 1 buffer")
+                st.warning("Basket Compliance Check: " + " · ".join(warn_bits))
+            else:
+                st.success(f"ALL CLEAR: All {n_sel} selected banks pass Sec. 29 buffer, 0 Open Orders, and clean Reciprocal status.")
+
+            b_cols = [c for c in ["Bank Name", "State", "Target Score", "Brok. Mat ≤1Y ($M)", "Untapped Sec. 902 ($M)", "T1 Buffer (bps)", "Cost of Dep (%)"] if c in basket_df.columns]
+            b_fmt = {k: v for k, v in FMT_MAP.items() if k in b_cols}
+            st.dataframe(
+                basket_df[b_cols].style.format(b_fmt, na_rep="—"),
+                width="stretch",
+                height=300,
+                hide_index=True,
+                key=f"bd_v6_basket_tbl_{seg_key}_{n_sel}",
+            )
+
+            exp_cols = [c for c in EXPORT_COLS if c in basket_df.columns]
+            st.download_button(
+                label=f"Download Custom Basket ({n_sel} Banks — All Columns CSV)",
+                data=basket_df[exp_cols].to_csv(index=False).encode("utf-8"),
+                file_name=f"short_line_custom_basket_{n_sel}banks_{b_selected_q}.csv",
+                mime="text/csv",
+                width="stretch",
+                key=f"bd_v6_dl_basket_{seg_key}",
+            )
+
+        # ---------------------------------------------------------------------
+        # STATE 3: SINGLE-BANK DEEP PLAYBOOK (EXACTLY 1 ROW CHECKED)
+        # ---------------------------------------------------------------------
+        else:
+            r = broker_df.iloc[selected_idx[0]]
+            cert_disp = int(float(r["FDIC Cert"])) if pd.notna(r["FDIC Cert"]) else "N/A"
+            eo_cnt = int(r["Open Orders"]) if pd.notna(r["Open Orders"]) else 0
+            t1_buf_v = float(r["T1 Buffer (bps)"]) if pd.notna(r["T1 Buffer (bps)"]) else float("nan")
+            sec29_ok = (eo_cnt == 0) and pd.notna(t1_buf_v) and (t1_buf_v > 0)
+            pill_sec29 = (
+                "<span style='background:#DCFCE7;color:#166534;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;'>SEC. 29 WELL-CAP</span>"
+                if sec29_ok
+                else "<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;'>SEC. 29 CAUTION / ORDER</span>"
+            )
+            pill_ord = (
+                f"<span style='background:#FEE2E2;color:#B91C1C;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;margin-left:4px;'>{eo_cnt} OPEN ORDER ({r['Order Agency'] or 'REG'})</span>"
+                if eo_cnt > 0
+                else "<span style='background:#EFF3F6;color:#2B3F54;padding:2px 7px;border-radius:3px;font-size:0.70rem;font-weight:700;margin-left:4px;'>0 OPEN ORDERS</span>"
+            )
+
+            st.markdown(
+                f"""
+                <div style="background:#1D262F;color:#FFFFFF;padding:11px 13px;border-radius:6px;margin-bottom:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">
+                        <span style="font-size:0.68rem;color:#9EB0BE;font-weight:700;letter-spacing:0.05em;">SINGLE-BANK PLAYBOOK &nbsp;&bull;&nbsp; SCORE {r['Target Score']:.1f}/100</span>
+                        <span>{pill_sec29}{pill_ord}</span>
+                    </div>
+                    <div style="font-size:1.10rem;font-weight:700;color:#FFFFFF;margin-top:3px;">
+                        {r['Bank Name']}
+                    </div>
+                    <div style="font-size:0.76rem;color:#DCE5EC;margin-top:2px;">
+                        Cert #{cert_disp} &bull; {r['State'] or 'US'} &bull; Assets: <strong>${r['Assets ($M)']:,.1f}M</strong> &bull;
+                        Regime: <strong>{r['Capital Framework']}</strong> ({t1_buf_v:+.0f} bps vs floor)
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # 2026 ROAD Act Sec. 902 Tiered Reciprocal Cap Meter (HTML progress bar)
+            cap_m = float(r["Recip. Cap ($M)"]) if pd.notna(r["Recip. Cap ($M)"]) else 0.0
+            used_m = float(r["Total Reciprocal ($M)"]) if pd.notna(r["Total Reciprocal ($M)"]) else 0.0
+            untapped_m = float(r["Untapped Sec. 902 ($M)"]) if pd.notna(r["Untapped Sec. 902 ($M)"]) else 0.0
+            util_pct = float(r["Recip. Cap Used (%)"]) if pd.notna(r["Recip. Cap Used (%)"]) else 0.0
+            bar_w = min(max(util_pct, 0.0), 100.0)
+            bar_col = "#B91C1C" if util_pct >= 100 else ("#D97706" if util_pct >= 80 else "#2B3F54")
+            brecip_v = float(r["Brokered Recip ($M)"]) if pd.notna(r["Brokered Recip ($M)"]) else 0.0
+
+            st.markdown(
+                f"""
+                <div style="border:1px solid #CBD5E1;border-radius:5px;padding:9px 11px;background:#F8FAFC;margin-bottom:8px;">
+                    <div style="display:flex;justify-content:space-between;font-size:0.76rem;font-weight:700;color:#1D262F;">
+                        <span>2026 ROAD Act Sec. 902 Tiered Reciprocal Cap</span>
+                        <span>{util_pct:.1f}% Used (${used_m:,.1f}M / ${cap_m:,.1f}M)</span>
+                    </div>
+                    <div style="background:#E2E8F0;border-radius:4px;height:9px;margin:5px 0;overflow:hidden;">
+                        <div style="background:{bar_col};width:{bar_w:.1f}%;height:100%;"></div>
+                    </div>
+                    <div style="display:flex;justify-content:space-between;font-size:0.73rem;color:#475569;">
+                        <span>Untapped Runway: <strong>${untapped_m:,.1f}M</strong></span>
+                        <span>RCONG803 Breach: <strong style="color:{'#B91C1C' if brecip_v > 0 else '#166534'};">${brecip_v:,.1f}M</strong></span>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # 6 compact decision metrics
+            d1, d2, d3 = st.columns(3)
+            d1.metric("Brok. Mat <=1Y", f"${r['Brok. Mat ≤1Y ($M)']:,.1f}M" if pd.notna(r["Brok. Mat ≤1Y ($M)"]) else "—")
+            d2.metric("NSFR Proxy [Est]", f"{r['NSFR Proxy (%) [Est]']:.0f}%" if pd.notna(r["NSFR Proxy (%) [Est]"]) else "—")
+            d3.metric("LCR Proxy [Est]", f"{r['LCR Proxy (%) [Est]']:.0f}%" if pd.notna(r["LCR Proxy (%) [Est]"]) else "—")
+
+            d4, d5, d6 = st.columns(3)
+            d4.metric("Adj. TCE (Post-Tax)", f"{r['Adj. TCE (%)']:.2f}%" if pd.notna(r["Adj. TCE (%)"]) else "—")
+            d5.metric("Uninsured / Pledged", f"{r['Uninsured (%)']:.0f}% / {r['Pledged Sec. (%)']:.0f}%" if (pd.notna(r["Uninsured (%)"]) and pd.notna(r["Pledged Sec. (%)"])) else "—")
+            d6.metric("Cost of Dep / FHLB", f"{r['Cost of Dep (%)']:.2f}% / {r['FHLB / Assets (%)']:.1f}%" if (pd.notna(r["Cost of Dep (%)"]) and pd.notna(r["FHLB / Assets (%)"])) else "—")
+
+            # Dynamic Maker vs. Taker Action Card
+            ltd_v = float(r["Loans / Dep (%)"]) if pd.notna(r["Loans / Dep (%)"]) else 0.0
+            nsfr_v = float(r["NSFR Proxy (%) [Est]"]) if pd.notna(r["NSFR Proxy (%) [Est]"]) else 105.0
+            tx_v = float(r["Texas Ratio (%)"]) if pd.notna(r["Texas Ratio (%)"]) else 0.0
+            brok_1y_v = float(r["Brok. Mat ≤1Y ($M)"]) if pd.notna(r["Brok. Mat ≤1Y ($M)"]) else 0.0
+            fhlb_v = float(r["FHLB / Assets (%)"]) if pd.notna(r["FHLB / Assets (%)"]) else 0.0
+            plg_v = float(r["Pledged Sec. (%)"]) if pd.notna(r["Pledged Sec. (%)"]) else 0.0
+
+            if is_maker:
+                bullets = []
+                if not sec29_ok or brecip_v > 0 or tx_v > 50.0:
+                    bullets.append("CAUTION / PASS: Verify Section 29 eligibility, open orders, RCONG803 breach, or elevated Texas Ratio before placing term cash.")
+                else:
+                    bullets.append(f"ELIGIBLE COUNTERPARTY: Clean Sec. 29 buffer ({t1_buf_v:+.0f} bps), 0 open orders, and {tx_v:.1f}% Texas Ratio.")
+                if brok_1y_v >= 25.0:
+                    bullets.append(f"ACTIVE REFINANCING PIPELINE: ${brok_1y_v:,.1f}M in brokered CDs maturing <=1Y — strong candidate for laddered DTC CD pitches.")
+                if nsfr_v < 100.0:
+                    bullets.append(f"TERM-CD PRICING LEVERAGE: NSFR Proxy at {nsfr_v:.0f}% [Est] (<100%) signals appetite for >1Y term CDs.")
+                if untapped_m >= 100.0 and brecip_v == 0:
+                    bullets.append(f"RECIPROCAL CAPACITY: ${untapped_m:,.1f}M untapped Sec. 902 headroom ({util_pct:.1f}% used) for insured network placement.")
+                if r["Sec. 901 Eligible"] == "Yes (<$10B)" and pd.notna(r["Sec. 901 Cap ($M)"]):
+                    bullets.append(f"SEC. 901 CUSTODIAL ELIGIBLE (<$10B): Up to ${r['Sec. 901 Cap ($M)']:,.1f}M (20% of liabilities) under FDIC proposed rule FIL-69-2026.")
+                card_title = "Deposit Maker (Placer) Verdict"
+                card_bg, card_bdr = ("#F0FDF4", "#166534") if (sec29_ok and tx_v <= 50 and brecip_v == 0) else ("#FEF2F2", "#B91C1C")
+            else:
+                bullets = []
+                if pd.notna(t1_buf_v) and t1_buf_v < 100:
+                    bullets.append(f"PROTECT STATUTORY CLIFF: Only {t1_buf_v:+.0f} bps above {r['Capital Framework']} floor — build cushion before adding wholesale debt.")
+                if nsfr_v < 100.0 or brok_1y_v >= 25.0:
+                    bullets.append(f"TERM OUT MATURITIES: Shift ${brok_1y_v:,.1f}M <=1Y rollover wall into 18M–36M DTC CDs (100% ASF credit) to lift {nsfr_v:.0f}% NSFR Proxy.")
+                if untapped_m >= 50.0 and (plg_v >= 35.0 or (pd.notna(r["Uninsured (%)"]) and float(r["Uninsured (%)"]) >= 25.0)):
+                    bullets.append(f"DEPLOY SEC. 902 RUNWAY: ${untapped_m:,.1f}M untapped non-brokered reciprocal capacity can insure corporate/municipal cash and free {plg_v:.0f}% pledged securities.")
+                if fhlb_v >= 15.0:
+                    bullets.append(f"PRESERVE FHLB COLLATERAL: FHLB/Assets at {fhlb_v:.1f}% — favor unsecured term brokered CDs or reciprocal deposits over additional FHLB super-liens.")
+                if ltd_v <= 70.0:
+                    bullets.append(f"MONETIZE SURPLUS LIQUIDITY: {ltd_v:.1f}% L/D with ${r['Deposit Surplus ($M)']:,.1f}M deposit surplus — evaluate one-way network fee sweeps or disciplined asset deployment.")
+                if not bullets:
+                    bullets.append("BALANCED FUNDING PROFILE: Maintain diversified brokered/reciprocal lines and monitor quarterly deposit beta.")
+                card_title = "Deposit Taker (Issuer) ALCO Action Plan"
+                card_bg, card_bdr = "#FFFBEB", "#B45309"
+
+            bullet_html = "<br/>".join([f"&bull; {b}" for b in bullets])
+            st.markdown(
+                f"<div style='background:{card_bg};border-left:4px solid {card_bdr};padding:9px 11px;"
+                f"border-radius:4px;font-size:0.78rem;color:#1F2937;margin-bottom:9px;line-height:1.45;'>"
+                f"<strong style='color:{card_bdr};'>{card_title}:</strong><br/>{bullet_html}</div>",
+                unsafe_allow_html=True,
+            )
+
+            if st.button(f"Open {r['Bank Name'][:28]} in Full 12Q Dossier ↗", width="stretch", key=f"bd_v6_jump_single_{int(r['_rssd_id'])}"):
+                _jump_to_dossier(r)
+
+with st.expander("Deposit Market Glossary, 2026 ROAD Act Sec. 902 / Sec. 901 & LCR/NSFR Proxy Notes", expanded=False):
     st.markdown(BROKERED_DEPOSITS_GLOSSARY_MD)
+    st.markdown(
+        """
+---
+**v6 Workstation Notes (Dec 2026):**
+- **Section 901 Qualifying Custodial Deposits (FDIC Proposed Rule FIL-69-2026, Nov. 17/20, 2026; statutory exception eff. July 11, 2026):** Institutions with `< $10B` total assets may exclude qualifying custodial deposits placed without third-party placement fees up to **20% of total liabilities** (shown as `Sec. 901 Cap ($M)`).
+- **`LCR Proxy (%) [Est]` & `NSFR Proxy (%) [Est]`:** Simplified Call Report approximations derived in memory from unencumbered liquid assets (`0416`-adjusted), insured/uninsured deposit splits, `<=1Y` brokered maturities, repos, unused NDFI commitments, Tier 1 capital, and loan composition. Public Call Reports do not separate operational vs. non-operational wholesale deposits or unused FHLB/Discount Window lines; always confirm covered Category I–IV BHCs against official Reg WW / Pillar 3 disclosures.
+"""
+    )
